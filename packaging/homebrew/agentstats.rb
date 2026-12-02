@@ -1,11 +1,8 @@
 # Homebrew Cask for `nelson960/homebrew-tap` (`Casks/agentstats.rb`).
-# Before publishing to your tap repo:
-#   Replace `<REPLACE_WITH_SHA256_FROM_RELEASE>` with the exact SHA-256 of `AgentStats-v0.1.0-universal.dmg`
-#   from the v0.1.0 GitHub Release `.sha256` asset.
 
 cask "agentstats" do
   version "0.1.0"
-  sha256 "<REPLACE_WITH_SHA256_FROM_RELEASE>"
+  sha256 "ec65eacf982e58c95049cb69ebb260ad3a526d715d1c42b4ce70cd467608a4bd"
 
   url "https://github.com/nelson960/AgentStats/releases/download/v#{version}/AgentStats-v#{version}-universal.dmg"
   name "AgentStats"
