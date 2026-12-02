@@ -7,7 +7,7 @@
     <img src="https://img.shields.io/badge/platform-macOS%2014%2B-black" alt="platform macOS 14+" />
     <img src="https://img.shields.io/badge/language-Swift-F05138" alt="language Swift" />
     <img src="https://img.shields.io/badge/license-MIT-blue" alt="license MIT" />
-    <img src="https://img.shields.io/badge/release-v0.1.0-brightgreen" alt="release v0.1.0" />
+    <img src="https://img.shields.io/badge/release-v0.1.1-brightgreen" alt="release v0.1.1" />
     <img src="https://img.shields.io/badge/privacy-local--first-teal" alt="privacy local-first" />
   </p>
 </div>
@@ -16,7 +16,7 @@
 
 ## Install
 
-1. Download `AgentStats-v0.1.0-universal.dmg` (or `.zip`) from [Releases](../../releases).
+1. Download `AgentStats-v0.1.1-universal.dmg` (or `.zip`) from [Releases](../../releases).
 2. Drag **AgentStats.app** into `/Applications` and launch it.
 3. Open **Settings** (gear icon) and click **Enable** for each agent you want to monitor.
 
@@ -88,7 +88,8 @@ swift test
 
 ## Uninstall
 
-1. In **AgentStats → Settings**, click **Disable** for each enabled agent, uncheck **Launch AgentStats at login**, and quit the app.
+1. In **AgentStats → Settings**, click **Remove All** (or **Disable** / **Remove** for each agent), uncheck **Launch AgentStats at login**, and quit the app.
+   *(If you deleted `AgentStats.app` first without disabling hooks, remove the `event-forwarder` entries from `~/.claude/settings.json`, `~/.codex/hooks.json`, and `~/.gemini/config/hooks.json`.)*
 2. Remove the app, local spool, preferences, and optional `.agentstats.bak` backups:
    ```bash
    rm -rf /Applications/AgentStats.app ~/Library/Application\ Support/AgentStats

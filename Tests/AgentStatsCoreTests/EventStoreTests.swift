@@ -233,4 +233,28 @@ final class EventStoreTests: XCTestCase {
         )
         XCTAssertEqual(searchMatch.displayedCount, 1)
     }
+
+    func testClearAgentAndClearTodayResetPerAgentState() async {
+        let store = EventStore()
+        let t0 = Date()
+
+        await store.ingest(HookEnvelope(receivedAt: t0, agent: .codex, hookEvent: "SessionStart", phase: .sessionStart, sessionID: "cx-1", source: .sessionLog), now: t0)
+        await store.ingest(HookEnvelope(receivedAt: t0, agent: .antigravity, hookEvent: "SessionStart", phase: .sessionStart, sessionID: "ag-1"), now: t0)
+
+        var snap = await store.snapshot(now: t0)
+        XCTAssertNotNil(snap.lastActivityAtByAgent[.codex])
+        XCTAssertNotNil(snap.lastActivityAtByAgent[.antigravity])
+
+        await store.clearAgent(.codex)
+        snap = await store.snapshot(now: t0)
+        XCTAssertNil(snap.lastActivityAtByAgent[.codex])
+        XCTAssertNil(snap.lastEventSourceByAgent[.codex])
+        XCTAssertNil(snap.activeSessionIDsByAgent[.codex])
+        XCTAssertNotNil(snap.lastActivityAtByAgent[.antigravity])
+
+        await store.clearToday()
+        snap = await store.snapshot(now: t0)
+        XCTAssertNil(snap.lastActivityAtByAgent[.antigravity])
+        XCTAssertNil(snap.activeSessionIDsByAgent[.antigravity])
+    }
 }

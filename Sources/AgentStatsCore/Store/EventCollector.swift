@@ -12,6 +12,8 @@ public final class EventCollector: @unchecked Sendable {
     private var codexMonitor: DirectoryJSONLMonitor?
     private var codexContextsByFile: [URL: CodexAdapter.SessionLogContext] = [:]
     private let codexContextLock = NSLock()
+    private let watcherLock = NSLock()
+    private var codexSessionMonitoringEnabled: Bool
     private var currentDayKey: String = ""
     private var midnightTimer: DispatchSourceTimer?
     private let codexAdapter = CodexAdapter()
@@ -25,12 +27,26 @@ public final class EventCollector: @unchecked Sendable {
         eventStore: EventStore,
         spoolDirectory: URL = SpoolPaths.defaultSpoolDirectory,
         codexSessionsRoot: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/sessions", isDirectory: true),
+        codexSessionMonitoringEnabled: Bool = false,
         onBatchIngested: @escaping @Sendable () -> Void
     ) {
         self.eventStore = eventStore
         self.spoolDirectory = spoolDirectory
         self.codexSessionsRoot = codexSessionsRoot
+        self.codexSessionMonitoringEnabled = codexSessionMonitoringEnabled
         self.onBatchIngested = onBatchIngested
+    }
+
+    public func setCodexSessionMonitoringEnabled(_ enabled: Bool) {
+        watcherLock.lock()
+        let changed = (codexSessionMonitoringEnabled != enabled)
+        codexSessionMonitoringEnabled = enabled
+        let hasStarted = !currentDayKey.isEmpty
+        watcherLock.unlock()
+
+        if changed && hasStarted {
+            attachTodayWatchers()
+        }
     }
 
     public func start() {
@@ -42,10 +58,13 @@ public final class EventCollector: @unchecked Sendable {
     public func stop() {
         midnightTimer?.cancel()
         midnightTimer = nil
+        watcherLock.lock()
         spoolTailer?.stop()
         spoolTailer = nil
         codexMonitor?.stop()
         codexMonitor = nil
+        currentDayKey = ""
+        watcherLock.unlock()
     }
 
     public func handleSystemWake() {
@@ -54,31 +73,47 @@ public final class EventCollector: @unchecked Sendable {
     }
 
     private func attachTodayWatchers() {
+        watcherLock.lock()
+        defer { watcherLock.unlock() }
+
         let now = Date()
         let dayKey = Self.dayString(for: now)
-        guard dayKey != currentDayKey else { return }
-        currentDayKey = dayKey
+        if dayKey != currentDayKey {
+            currentDayKey = dayKey
 
-        spoolTailer?.stop()
-        let spoolFile = SpoolPaths.spoolFileURL(for: now, in: spoolDirectory)
-        let tailer = JSONLTailer(fileURL: spoolFile, startFromBeginning: true) { [weak self] lines in
-            self?.handleSpoolLines(lines)
-        }
-        spoolTailer = tailer
-        tailer.start()
-
-        codexMonitor?.stop()
-        let parts = dayKey.split(separator: "-")
-        if parts.count == 3 {
-            let todayCodexDir = codexSessionsRoot
-                .appendingPathComponent(String(parts[0]), isDirectory: true)
-                .appendingPathComponent(String(parts[1]), isDirectory: true)
-                .appendingPathComponent(String(parts[2]), isDirectory: true)
-            let monitor = DirectoryJSONLMonitor(directoryURL: todayCodexDir) { [weak self] fileURL, lines in
-                self?.handleCodexSessionLines(fileURL: fileURL, lines: lines)
+            spoolTailer?.stop()
+            let spoolFile = SpoolPaths.spoolFileURL(for: now, in: spoolDirectory)
+            let tailer = JSONLTailer(fileURL: spoolFile, startFromBeginning: true) { [weak self] lines in
+                self?.handleSpoolLines(lines)
             }
-            codexMonitor = monitor
-            monitor.start()
+            spoolTailer = tailer
+            tailer.start()
+
+            codexMonitor?.stop()
+            codexMonitor = nil
+        }
+
+        if codexSessionMonitoringEnabled {
+            if codexMonitor == nil {
+                let parts = dayKey.split(separator: "-")
+                if parts.count == 3 {
+                    let todayCodexDir = codexSessionsRoot
+                        .appendingPathComponent(String(parts[0]), isDirectory: true)
+                        .appendingPathComponent(String(parts[1]), isDirectory: true)
+                        .appendingPathComponent(String(parts[2]), isDirectory: true)
+                    let monitor = DirectoryJSONLMonitor(directoryURL: todayCodexDir) { [weak self] fileURL, lines in
+                        self?.handleCodexSessionLines(fileURL: fileURL, lines: lines)
+                    }
+                    codexMonitor = monitor
+                    monitor.start()
+                }
+            }
+        } else {
+            codexMonitor?.stop()
+            codexMonitor = nil
+            codexContextLock.lock()
+            codexContextsByFile.removeAll()
+            codexContextLock.unlock()
         }
     }
 

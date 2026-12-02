@@ -52,8 +52,8 @@ public final class AgentStatsModel: ObservableObject {
     public func startIfNeeded() {
         guard !isStarted else { return }
         isStarted = true
-        collector.start()
         refreshIntegrations()
+        collector.start()
         refreshProcessSnapshots()
         scheduleSnapshotRefresh()
         restartTimers()
@@ -98,6 +98,8 @@ public final class AgentStatsModel: ObservableObject {
 
     public func refreshIntegrations() {
         integrations = AgentDiscovery.discoverIntegrations(installer: installer)
+        let codexEnabled = integrations.first(where: { $0.agent == .codex })?.hookStatus.isInstalled ?? false
+        collector.setCodexSessionMonitoringEnabled(codexEnabled)
         rebuildDerivedState(now: Date())
     }
 
@@ -130,6 +132,30 @@ public final class AgentStatsModel: ObservableObject {
             lastErrorMessage = error.localizedDescription
         }
         refreshIntegrations()
+        if !enable {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.eventStore.clearAgent(agent)
+                await self.refreshSnapshotNow()
+            }
+        }
+    }
+
+    public func disableAllIntegrations() {
+        do {
+            try installer.uninstallAll()
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        refreshIntegrations()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            for agent in [AgentKind.claudeCode, .codex, .antigravity] {
+                await self.eventStore.clearAgent(agent)
+            }
+            await self.refreshSnapshotNow()
+        }
     }
 
     public func clearToday() {
@@ -176,15 +202,19 @@ public final class AgentStatsModel: ObservableObject {
 
     private func rebuildDerivedState(now: Date) {
         let statuses = integrationStatusMap
+        let enabledAgents = Set(statuses.filter { $0.value.isInstalled }.map(\.key)).union([.other])
+        let scopedProcessSnapshots = processSnapshots.filter { enabledAgents.contains($0.key) }
+
         self.agentCards = AgentDiscovery.buildAgentCards(
             snapshot: snapshot,
-            processSnapshots: processSnapshots,
+            processSnapshots: scopedProcessSnapshots,
             integrationStatuses: statuses,
             now: now
-        )
+        ).filter { enabledAgents.contains($0.agent) }
+
         self.healthSummaries = AgentDiscovery.buildHealthSummaries(
             snapshot: snapshot,
-            processSnapshots: processSnapshots,
+            processSnapshots: scopedProcessSnapshots,
             integrationStatuses: statuses
         )
     }

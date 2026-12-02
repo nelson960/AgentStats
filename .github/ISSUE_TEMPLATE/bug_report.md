@@ -21,7 +21,7 @@ What you expected to happen.
 **Environment**
 - macOS version: (e.g. `macOS 15.3`)
 - Architecture: (`Apple Silicon arm64` / `Intel x86_64`)
-- AgentStats version: (`0.1.0`)
+- AgentStats version: (`0.1.1`)
 - Build type: (`Signed Release` / `Unsigned Release` / `Built from source`)
 - Monitored agents involved: (`Claude Code`, `Codex`, `Antigravity`)
 

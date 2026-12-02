@@ -186,10 +186,21 @@ struct SettingsView: View {
 
     private var integrationsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("AGENT HOOK INTEGRATIONS")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .tracking(0.6)
+            HStack {
+                Text("AGENT HOOK INTEGRATIONS")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .tracking(0.6)
+                Spacer()
+                if model.integrations.contains(where: { $0.hookStatus != .notInstalled }) {
+                    Button("Remove All") {
+                        model.disableAllIntegrations()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                }
+            }
 
             if let error = model.lastErrorMessage {
                 Text(error)
@@ -230,11 +241,18 @@ struct SettingsView: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     case .needsRepair:
-                        Button("Repair") {
-                            model.toggleIntegration(integration.agent, enable: true)
+                        HStack(spacing: 4) {
+                            Button("Remove") {
+                                model.toggleIntegration(integration.agent, enable: false)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            Button("Repair") {
+                                model.toggleIntegration(integration.agent, enable: true)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
                     }
                 }
                 .padding(8)

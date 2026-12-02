@@ -122,7 +122,11 @@ public struct IntegrationInstaller: Sendable {
         let expectedQuoted = "\"\(forwarderPath)\""
         let allMatchPath = commands.allSatisfy { $0.contains(expectedQuoted) || $0.contains(forwarderPath) }
         if !allMatchPath {
-            return .needsRepair("App path changed")
+            let anyMissingBinary = commands.contains { cmd in
+                guard let exePath = Self.extractExecutablePath(from: cmd) else { return true }
+                return !FileManager.default.isExecutableFile(atPath: exePath)
+            }
+            return .needsRepair(anyMissingBinary ? "Previous app removed" : "App path changed")
         }
         if agent == .claudeCode,
            let hooksDict = root["hooks"] as? [String: Any],
@@ -187,7 +191,6 @@ public struct IntegrationInstaller: Sendable {
 
         for url in urls where FileManager.default.fileExists(atPath: url.path) {
             var root = try loadOrEmptyObject(at: url)
-            try createBackupIfNeeded(at: url)
 
             switch agent {
             case .claudeCode, .codex:
@@ -199,6 +202,12 @@ public struct IntegrationInstaller: Sendable {
             }
 
             try writeJSONObject(root, to: url)
+        }
+    }
+
+    public func uninstallAll() throws {
+        for agent in [AgentKind.claudeCode, .codex, .antigravity] {
+            try uninstall(for: agent)
         }
     }
 
@@ -356,6 +365,15 @@ public struct IntegrationInstaller: Sendable {
     private func isAgentStatsHook(_ hook: [String: Any]) -> Bool {
         guard let command = hook["command"] as? String else { return false }
         return command.contains(Self.markerSubstring)
+    }
+
+    private static func extractExecutablePath(from command: String) -> String? {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("\""), let closeQuote = trimmed.dropFirst().firstIndex(of: "\"") {
+            return String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeQuote])
+        }
+        return trimmed.split(separator: " ", maxSplits: 1).first.map(String.init)
     }
 
     private func loadOrEmptyObject(at url: URL) throws -> [String: Any] {

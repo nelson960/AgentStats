@@ -77,4 +77,53 @@ final class FileWatcherAndPreferencesTests: XCTestCase {
         XCTAssertEqual(prefs2.agentFilter, .claudeCode)
         XCTAssertFalse(prefs2.isVisible(.sessionID))
     }
+
+    func testEventCollectorIgnoresCodexSessionLogsWhenDisabled() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agentstats-collector-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let spoolDir = tmpDir.appendingPathComponent("spool", isDirectory: true)
+        let codexRoot = tmpDir.appendingPathComponent("codex-sessions", isDirectory: true)
+
+        let df = DateFormatter()
+        df.calendar = Calendar(identifier: .gregorian)
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+        let parts = df.string(from: Date()).split(separator: "-")
+        let todayCodexDir = codexRoot
+            .appendingPathComponent(String(parts[0]), isDirectory: true)
+            .appendingPathComponent(String(parts[1]), isDirectory: true)
+            .appendingPathComponent(String(parts[2]), isDirectory: true)
+        try FileManager.default.createDirectory(at: todayCodexDir, withIntermediateDirectories: true)
+
+        let rolloutFile = todayCodexDir.appendingPathComponent("rollout-test.jsonl")
+        let rolloutLine = #"{"timestamp":"2026-12-02T12:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_1","arguments":"{\"cmd\":\"echo hi\"}"}}"#
+        try (rolloutLine + "\n").write(to: rolloutFile, atomically: true, encoding: .utf8)
+
+        let store = EventStore()
+        let collector = EventCollector(
+            eventStore: store,
+            spoolDirectory: spoolDir,
+            codexSessionsRoot: codexRoot,
+            codexSessionMonitoringEnabled: false,
+            onBatchIngested: {}
+        )
+        collector.start()
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        var snap = await store.snapshot()
+        XCTAssertNil(snap.lastActivityAtByAgent[.codex])
+        XCTAssertEqual(snap.totalCallsToday, 0)
+
+        collector.setCodexSessionMonitoringEnabled(true)
+        try await Task.sleep(nanoseconds: 350_000_000)
+
+        snap = await store.snapshot()
+        XCTAssertNotNil(snap.lastActivityAtByAgent[.codex])
+        XCTAssertEqual(snap.totalCallsToday, 1)
+
+        collector.stop()
+    }
 }

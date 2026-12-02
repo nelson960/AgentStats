@@ -127,5 +127,37 @@ final class IntegrationInstallerTests: XCTestCase {
             workingDirectory: "/"
         )
         XCTAssertEqual(rootSlashProc.displayPath, "/Applications/Antigravity.app/Contents/MacOS/Electron")
+
+        // uv / uvx running an MCP stdio daemon must be treated as runtime helper, while `uv run pytest` stays real work
+        XCTAssertTrue(ProcessMonitor.isRuntimeHelperProcess(name: "uv", executablePath: "/opt/homebrew/bin/uv", commandLine: "uv tool run mcp-server-fetch --stdio"))
+        XCTAssertTrue(ProcessMonitor.isRuntimeHelperProcess(name: "uv", executablePath: "/opt/homebrew/bin/uv", commandLine: nil))
+        XCTAssertFalse(ProcessMonitor.isRuntimeHelperProcess(name: "uv", executablePath: "/opt/homebrew/bin/uv", commandLine: "uv run pytest tests/"))
+    }
+
+    func testStaleMissingBinaryShowsRemovedReasonAndUninstallAllCleansAll() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agentstats-removeall-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let oldInstaller = IntegrationInstaller(
+            homeDirectory: tmpRoot,
+            forwarderPath: "/tmp/nonexistent-AgentStats-\(UUID().uuidString).app/Contents/MacOS/event-forwarder"
+        )
+        try oldInstaller.install(for: .claudeCode)
+        try oldInstaller.install(for: .codex)
+        try oldInstaller.install(for: .antigravity)
+
+        let newInstaller = IntegrationInstaller(
+            homeDirectory: tmpRoot,
+            forwarderPath: "/Users/developer/Applications/AgentStats.app/Contents/MacOS/event-forwarder"
+        )
+        XCTAssertEqual(newInstaller.status(for: .claudeCode), .needsRepair("Previous app removed"))
+        XCTAssertEqual(newInstaller.status(for: .codex), .needsRepair("Previous app removed"))
+        XCTAssertEqual(newInstaller.status(for: .antigravity), .needsRepair("Previous app removed"))
+
+        try newInstaller.uninstallAll()
+        XCTAssertEqual(newInstaller.status(for: .claudeCode), .notInstalled)
+        XCTAssertEqual(newInstaller.status(for: .codex), .notInstalled)
+        XCTAssertEqual(newInstaller.status(for: .antigravity), .notInstalled)
     }
 }

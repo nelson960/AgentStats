@@ -328,6 +328,14 @@ public final class ProcessMonitor: @unchecked Sendable {
         if lowerName == "dart" && (lowerCmd.isEmpty || lowerCmd.contains("mcp") || lowerCmd.contains("language-server") || lowerCmd.contains("devtools")) {
             return true
         }
+        // Persistent MCP / stdio server launchers spawned by agents (e.g. `uv`, `uvx`, `npx`)
+        if (lowerName == "uv" || lowerName == "uvx" || lowerName == "npx" || lowerName == "node" || lowerName == "python" || lowerName == "python3") &&
+            (lowerCmd.contains("mcp") || lowerCmd.contains("--stdio") || lowerCmd.contains("tool run") || lowerCmd.contains("language-server")) {
+            return true
+        }
+        if (lowerName == "uv" || lowerName == "uvx") && lowerCmd.isEmpty {
+            return true
+        }
         return false
     }
 

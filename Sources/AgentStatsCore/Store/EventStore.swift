@@ -270,10 +270,24 @@ public actor EventStore {
         totalCallsToday = 0
         recentTimestamps.removeAll()
         lastCompletedByAgent.removeAll()
+        lastActivityAtByAgent.removeAll()
+        lastEventSourceByAgent.removeAll()
+        activeSessionIDsByAgent.removeAll()
         seenEnvelopeKeys.removeAll()
         seenEnvelopeOrder.removeAll()
         parseErrorsCount = 0
         droppedEventsCount = 0
+    }
+
+    public func clearAgent(_ agent: AgentKind) {
+        activeCalls = activeCalls.filter { $0.value.agent != agent }
+        activeKeyStacks = activeKeyStacks.filter { !$0.key.hasPrefix("\(agent.rawValue)|") }
+        activeInvocations = activeInvocations.filter { $0.value.agent != agent }
+        waitingForPermission = waitingForPermission.filter { $0.value.agent != agent }
+        lastCompletedByAgent.removeValue(forKey: agent)
+        lastActivityAtByAgent.removeValue(forKey: agent)
+        lastEventSourceByAgent.removeValue(forKey: agent)
+        activeSessionIDsByAgent.removeValue(forKey: agent)
     }
 
     public func snapshot(now: Date = Date()) -> EventStoreSnapshot {

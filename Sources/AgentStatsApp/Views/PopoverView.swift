@@ -35,6 +35,7 @@ public struct PopoverView: View {
             resizeHandleBar
         }
         .frame(width: 410, height: effectiveHeight)
+        .background(Color(nsColor: .windowBackgroundColor))
         .clipped()
         .onAppear {
             model.setPopoverOpen(true)

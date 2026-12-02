@@ -6,6 +6,8 @@ import Darwin
 public final class JSONLTailer: @unchecked Sendable {
     public let fileURL: URL
     private let queue: DispatchQueue
+    private let queueKey = DispatchSpecificKey<UUID>()
+    private let queueID = UUID()
     private let onLines: @Sendable ([String]) -> Void
 
     private var fileDescriptor: Int32 = -1
@@ -25,6 +27,9 @@ public final class JSONLTailer: @unchecked Sendable {
         self.fileURL = fileURL
         self.queue = queue
         self.onLines = onLines
+        if queue.getSpecific(key: queueKey) == nil {
+            queue.setSpecific(key: queueKey, value: queueID)
+        }
         if !startFromBeginning,
            let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
            let size = attrs[.size] as? NSNumber {
@@ -45,10 +50,17 @@ public final class JSONLTailer: @unchecked Sendable {
     }
 
     public func stop() {
-        queue.sync {
+        let performStop = {
+            guard !self.isStopped else { return }
             self.isStopped = true
             self.tearDownFileSource()
             self.tearDownDirectorySource()
+        }
+        if DispatchQueue.getSpecific(key: queueKey) == queue.getSpecific(key: queueKey),
+           queue.getSpecific(key: queueKey) != nil {
+            performStop()
+        } else {
+            queue.sync(execute: performStop)
         }
     }
 
@@ -189,6 +201,8 @@ public final class JSONLTailer: @unchecked Sendable {
 public final class DirectoryJSONLMonitor: @unchecked Sendable {
     public let directoryURL: URL
     private let queue: DispatchQueue
+    private let queueKey = DispatchSpecificKey<UUID>()
+    private let queueID = UUID()
     private let onLines: @Sendable (URL, [String]) -> Void
 
     private var tailers: [URL: JSONLTailer] = [:]
@@ -204,6 +218,7 @@ public final class DirectoryJSONLMonitor: @unchecked Sendable {
         self.directoryURL = directoryURL
         self.queue = queue
         self.onLines = onLines
+        queue.setSpecific(key: queueKey, value: queueID)
     }
 
     deinit {
@@ -219,7 +234,8 @@ public final class DirectoryJSONLMonitor: @unchecked Sendable {
     }
 
     public func stop() {
-        queue.sync {
+        let performStop = {
+            guard !self.isStopped else { return }
             self.isStopped = true
             self.dirSource?.cancel()
             self.dirSource = nil
@@ -227,6 +243,11 @@ public final class DirectoryJSONLMonitor: @unchecked Sendable {
                 tailer.stop()
             }
             self.tailers.removeAll()
+        }
+        if DispatchQueue.getSpecific(key: queueKey) == queueID {
+            performStop()
+        } else {
+            queue.sync(execute: performStop)
         }
     }
 
@@ -266,7 +287,7 @@ public final class DirectoryJSONLMonitor: @unchecked Sendable {
 
         for url in contents where url.pathExtension == "jsonl" {
             if tailers[url] == nil {
-                let tailer = JSONLTailer(fileURL: url, startFromBeginning: true, queue: queue) { [weak self] lines in
+                let tailer = JSONLTailer(fileURL: url, startFromBeginning: true) { [weak self] lines in
                     self?.onLines(url, lines)
                 }
                 tailers[url] = tailer
