@@ -1,0 +1,175 @@
+import XCTest
+@testable import AgentStatsCore
+
+final class AdapterTests: XCTestCase {
+    private func loadFixture(_ name: String) throws -> Data {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: name, withExtension: "json", subdirectory: "Fixtures"))
+        return try Data(contentsOf: url)
+    }
+
+    func testClaudeCodeFixtureAndFailure() throws {
+        let data = try loadFixture("claude_pre_bash")
+        let env = try XCTUnwrap(EventNormalizer.normalize(agent: .claudeCode, hookEventHint: nil, jsonData: data))
+        XCTAssertEqual(env.agent, .claudeCode)
+        XCTAssertEqual(env.phase, .toolStart)
+        XCTAssertEqual(env.toolCallID, "toolu_01ABC")
+        XCTAssertEqual(env.category, .shell)
+        XCTAssertEqual(env.activeTitle, "Building Swift application")
+        XCTAssertEqual(env.summary, "swift build -c release")
+
+        let failJSON: [String: Any] = [
+            "session_id": "sess-claude-001",
+            "hook_event_name": "PostToolUseFailure",
+            "tool_use_id": "toolu_01ABC",
+            "tool_name": "Bash",
+            "error": "Command failed with exit code 1",
+            "is_interrupt": true
+        ]
+        let failEnv = try XCTUnwrap(EventNormalizer.normalize(agent: .claudeCode, hookEventHint: nil, json: failJSON))
+        XCTAssertEqual(failEnv.phase, .toolFail)
+        XCTAssertTrue(failEnv.isInterrupt)
+        XCTAssertEqual(failEnv.errorMessage, "Command failed with exit code 1")
+
+        // UserPromptSubmit excludes raw prompt text
+        let promptJSON: [String: Any] = [
+            "session_id": "sess-claude-001",
+            "cwd": "/Users/developer/Projects/agentstats",
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "DO NOT STORE THIS SECRET PROMPT"
+        ]
+        let promptEnv = try XCTUnwrap(EventNormalizer.normalize(agent: .claudeCode, hookEventHint: nil, json: promptJSON))
+        XCTAssertEqual(promptEnv.phase, .invocationStart)
+        XCTAssertFalse(promptEnv.summary.contains("SECRET PROMPT"))
+
+        // Notification permission_prompt transitions to waitingForPermission
+        let notifJSON: [String: Any] = [
+            "session_id": "sess-claude-001",
+            "hook_event_name": "Notification",
+            "notification_type": "permission_prompt",
+            "message": "Allow Bash?"
+        ]
+        let notifEnv = try XCTUnwrap(EventNormalizer.normalize(agent: .claudeCode, hookEventHint: nil, json: notifJSON))
+        XCTAssertEqual(notifEnv.phase, .waitingForPermission)
+    }
+
+    func testCodexRolloutLogSchemas() throws {
+        let codex = CodexAdapter()
+        var ctx = CodexAdapter.SessionLogContext(sessionID: "fallback-id")
+
+        let metaLine = #"{"timestamp":"2026-12-02T05:00:00Z","type":"session_meta","payload":{"id":"codex-sess-99","cwd":"/Users/developer/Projects/agentstats"}}"#
+        if case .envelope(let metaEnv) = codex.parseSessionLogLineWithOutcome(metaLine, context: &ctx) {
+            XCTAssertEqual(metaEnv.phase, .sessionStart)
+            XCTAssertEqual(metaEnv.sessionID, "codex-sess-99")
+            XCTAssertEqual(metaEnv.workingDirectory, "/Users/developer/Projects/agentstats")
+        } else {
+            XCTFail("Expected session_meta envelope")
+        }
+
+        let fnCall = #"{"timestamp":"2026-12-02T05:00:01Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"git status\"}","call_id":"call_fn_1"}}"#
+        if case .envelope(let fnEnv) = codex.parseSessionLogLineWithOutcome(fnCall, context: &ctx) {
+            XCTAssertEqual(fnEnv.phase, .toolStart)
+            XCTAssertEqual(fnEnv.sessionID, "codex-sess-99")
+            XCTAssertEqual(fnEnv.category, .shell)
+            XCTAssertEqual(fnEnv.summary, "git status")
+        } else {
+            XCTFail("Expected function_call envelope")
+        }
+
+        let fnOut = #"{"timestamp":"2026-12-02T05:00:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_fn_1","output":"{\"metadata\":{\"exit_code\":2}}"}}"#
+        if case .envelope(let outEnv) = codex.parseSessionLogLineWithOutcome(fnOut, context: &ctx) {
+            XCTAssertEqual(outEnv.phase, .toolFail)
+            XCTAssertEqual(outEnv.exitCode, 2)
+        } else {
+            XCTFail("Expected function_call_output envelope")
+        }
+
+        let localShell = #"{"timestamp":"2026-12-02T05:00:03Z","type":"response_item","payload":{"type":"local_shell_call","call_id":"sh_1","status":"completed","action":{"command":["swift","test"]}}}"#
+        if case .envelope(let shEnv) = codex.parseSessionLogLineWithOutcome(localShell, context: &ctx) {
+            XCTAssertEqual(shEnv.category, .shell)
+            XCTAssertEqual(shEnv.summary, "swift test")
+            XCTAssertEqual(shEnv.phase, .toolComplete)
+        } else {
+            XCTFail("Expected local_shell_call envelope")
+        }
+
+        let customPatch = #"{"timestamp":"2026-12-02T05:00:04Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"patch_1","input":"*** Begin Patch\n*** Update File: /Users/developer/Projects/agentstats/Sources/App.swift\n*** End Patch"}}"#
+        if case .envelope(let patchEnv) = codex.parseSessionLogLineWithOutcome(customPatch, context: &ctx) {
+            XCTAssertEqual(patchEnv.category, .file)
+            XCTAssertEqual(patchEnv.summary, "Sources/App.swift")
+        } else {
+            XCTFail("Expected custom_tool_call envelope")
+        }
+
+        let customPatchOut = #"{"timestamp":"2026-12-02T05:00:05Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"patch_1","output":"Success"}}"#
+        if case .envelope(let patchOutEnv) = codex.parseSessionLogLineWithOutcome(customPatchOut, context: &ctx) {
+            XCTAssertEqual(patchOutEnv.category, .file)
+            XCTAssertEqual(patchOutEnv.summary, "Sources/App.swift")
+        } else {
+            XCTFail("Expected custom_tool_call_output envelope")
+        }
+
+        if case .parseError = codex.parseSessionLogLineWithOutcome("{bad json", context: &ctx) {
+            // Expected
+        } else {
+            XCTFail("Expected parseError")
+        }
+    }
+
+    func testCodexFixtureAndSessionLogHostedSearch() throws {
+        let data = try loadFixture("codex_pre_patch")
+        let env = try XCTUnwrap(EventNormalizer.normalize(agent: .codex, hookEventHint: nil, jsonData: data))
+        XCTAssertEqual(env.agent, .codex)
+        XCTAssertEqual(env.phase, .toolStart)
+        XCTAssertEqual(env.category, .file)
+        XCTAssertEqual(env.activeTitle, "Applying file patch")
+        XCTAssertEqual(env.summary, "Sources/EventCollector.swift")
+
+        let logLine = #"{"timestamp":"2026-12-02T04:00:00Z","type":"response_item","payload":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"query":"SwiftUI MenuBarExtra window"}}}"#
+        let codex = CodexAdapter()
+        let logEnv = try XCTUnwrap(codex.parseSessionLogLine(logLine, sessionIDHint: "rollout-1"))
+        XCTAssertEqual(logEnv.source, .sessionLog)
+        XCTAssertEqual(logEnv.category, .web)
+        XCTAssertEqual(logEnv.summary, "SwiftUI MenuBarExtra window")
+        XCTAssertEqual(logEnv.phase, .toolComplete)
+    }
+
+    func testAntigravityFixture() throws {
+        let data = try loadFixture("antigravity_pre_web")
+        let env = try XCTUnwrap(EventNormalizer.normalize(agent: .antigravity, hookEventHint: nil, jsonData: data))
+        XCTAssertEqual(env.agent, .antigravity)
+        XCTAssertEqual(env.phase, .toolStart)
+        XCTAssertEqual(env.toolCallID, "agy_call_7")
+        XCTAssertEqual(env.category, .web)
+        XCTAssertEqual(env.activeTitle, "Searching the web")
+        XCTAssertEqual(env.summary, "SwiftUI MenuBarExtra documentation")
+
+        let preInvJSON: [String: Any] = [
+            "conversationId": "conv-1",
+            "cwd": "/Users/developer/Projects/agentstats",
+            "hookEventName": "PreInvocation",
+            "invocationNum": 4,
+            "modelName": "gemini-pro",
+            "lastUserInput": "SECRET PROMPT TEXT THAT MUST NOT BE LOGGED"
+        ]
+        let invEnv = try XCTUnwrap(EventNormalizer.normalize(agent: .antigravity, hookEventHint: nil, json: preInvJSON))
+        XCTAssertEqual(invEnv.phase, .invocationStart)
+        XCTAssertEqual(invEnv.summary, "Turn #4")
+        XCTAssertEqual(invEnv.argumentsSummary, "gemini-pro")
+        XCTAssertFalse(invEnv.summary.contains("SECRET PROMPT"))
+
+        // Stringified JSON toolCall.args should still extract file path
+        let stringifiedArgsJSON: [String: Any] = [
+            "conversationId": "conv-1",
+            "cwd": "/Users/developer/Projects/agentstats",
+            "hookEventName": "PreToolUse",
+            "toolCall": [
+                "id": "call-str-1",
+                "name": "read_file",
+                "args": "{\"Path\":\"/Users/developer/Projects/agentstats/Sources/App.swift\"}"
+            ]
+        ]
+        let strEnv = try XCTUnwrap(EventNormalizer.normalize(agent: .antigravity, hookEventHint: nil, json: stringifiedArgsJSON))
+        XCTAssertEqual(strEnv.category, .file)
+        XCTAssertEqual(strEnv.summary, "Sources/App.swift")
+    }
+}

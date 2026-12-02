@@ -1,0 +1,30 @@
+# Build & SwiftPM artifacts
+build/
+dist/
+release/
+.build/
+.swiftpm/
+DerivedData/
+*.xcarchive
+*.zip
+*.dmg
+*.sha256
+
+# Xcode & IDE files
+*.xcuserdata
+*.xcworkspace/xcuserdata/
+.vscode/
+
+# Secrets & signing material
+.env
+.env.*
+*.p12
+*.cer
+*.mobileprovision
+*.provisionprofile
+
+# macOS system files
+.DS_Store
+*.bak
+
+PLAN.md

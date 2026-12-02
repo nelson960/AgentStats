@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-build:
+    name: Swift Test & App Bundle (macOS)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain versions
+        run: |
+          sw_vers
+          swift --version
+
+      - name: Run Swift tests
+        run: swift test
+
+      - name: Build release app bundle
+        run: ./scripts/build_app.sh
+
+      - name: Verify bundle contents
+        run: |
+          test -x build/AgentStats.app/Contents/MacOS/AgentStats
+          test -x build/AgentStats.app/Contents/MacOS/event-forwarder
+          test -f build/AgentStats.app/Contents/Info.plist
+          test -f build/AgentStats.app/Contents/Resources/AppIcon.icns
+          codesign --verify --deep --strict build/AgentStats.app

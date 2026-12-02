@@ -1,0 +1,10 @@
+{
+  "session_id": "sess-codex-002",
+  "cwd": "/Users/developer/Projects/agentstats",
+  "hook_event_name": "PreToolUse",
+  "call_id": "call_codex_99",
+  "tool_name": "apply_patch",
+  "tool_input": {
+    "patch": "*** Begin Patch\n*** Update File: /Users/developer/Projects/agentstats/Sources/EventCollector.swift\n@@ -1,2 +1,2 @@\n-old\n+new\n*** End Patch"
+  }
+}

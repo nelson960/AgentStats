@@ -1,0 +1,12 @@
+{
+  "session_id": "sess-agy-003",
+  "cwd": "/Users/developer/Projects/agentstats",
+  "lifecycle_event": "pre_tool_execution",
+  "tool_call": {
+    "id": "agy_call_7",
+    "name": "search_web",
+    "args": {
+      "query": "SwiftUI MenuBarExtra documentation"
+    }
+  }
+}

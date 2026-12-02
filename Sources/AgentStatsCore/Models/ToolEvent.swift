@@ -1,0 +1,226 @@
+import Foundation
+
+public enum AgentKind: String, Codable, CaseIterable, Sendable, Identifiable {
+    case claudeCode = "claude_code"
+    case codex = "codex"
+    case antigravity = "antigravity"
+    case other = "other"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .claudeCode: return "Claude Code"
+        case .codex: return "Codex"
+        case .antigravity: return "Antigravity"
+        case .other: return "Other"
+        }
+    }
+
+    public static func fromCLIArgument(_ value: String) -> AgentKind {
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "claude", "claude_code", "claudecode", "claude-code":
+            return .claudeCode
+        case "codex", "openai-codex":
+            return .codex
+        case "antigravity", "agy", "gemini-antigravity":
+            return .antigravity
+        default:
+            return .other
+        }
+    }
+}
+
+public enum ToolCategory: String, Codable, CaseIterable, Sendable, Identifiable {
+    case shell
+    case file
+    case web
+    case mcp
+    case browser
+    case subagent
+    case other
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .shell: return "Shell"
+        case .file: return "Files"
+        case .web: return "Web"
+        case .mcp: return "MCP"
+        case .browser: return "Browser"
+        case .subagent: return "Subagent"
+        case .other: return "Other"
+        }
+    }
+
+    /// Maps all 7 internal categories into the 5 compact legend buckets shown in Tool Usage Today.
+    public var summaryBucket: ToolSummaryBucket {
+        switch self {
+        case .shell: return .shell
+        case .file: return .files
+        case .web: return .web
+        case .mcp: return .mcp
+        case .browser, .subagent, .other: return .other
+        }
+    }
+}
+
+public enum ToolSummaryBucket: String, CaseIterable, Identifiable, Sendable {
+    case shell
+    case files
+    case web
+    case mcp
+    case other
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .shell: return "Shell"
+        case .files: return "Files"
+        case .web: return "Web"
+        case .mcp: return "MCP"
+        case .other: return "Other"
+        }
+    }
+}
+
+public enum ToolStatus: String, Codable, CaseIterable, Sendable {
+    case running
+    case completed
+    case failed
+    case cancelled
+    case unknown
+
+    public var displayName: String {
+        switch self {
+        case .running: return "Running"
+        case .completed: return "Completed"
+        case .failed: return "Failed"
+        case .cancelled: return "Cancelled"
+        case .unknown: return "Unknown"
+        }
+    }
+
+    public var isTerminal: Bool {
+        self != .running
+    }
+}
+
+public enum EventSource: String, Codable, Sendable {
+    case harnessHook = "harness_hook"
+    case sessionLog = "session_log"
+    case processObservation = "process_observation"
+
+    public var displayLabel: String {
+        switch self {
+        case .harnessHook: return "Reported by harness"
+        case .sessionLog: return "Observed in session log"
+        case .processObservation: return "Observed by macOS"
+        }
+    }
+}
+
+public struct ToolEvent: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let sessionID: String
+    public let toolCallID: String?
+    public let agent: AgentKind
+    public let agentName: String
+    public let toolName: String
+    public let category: ToolCategory
+    public let activeTitle: String
+    public let completedTitle: String
+    public let summary: String
+    public let argumentsSummary: String?
+    public let timestamp: Date
+    public var completedAt: Date?
+    public let workingDirectory: String?
+    public var status: ToolStatus
+    public var duration: Double?
+    public var exitCode: Int?
+    public var errorMessage: String?
+    public let source: EventSource
+    public let sourceDetail: String?
+    public let processID: Int32?
+
+    public init(
+        id: UUID = UUID(),
+        sessionID: String,
+        toolCallID: String? = nil,
+        agent: AgentKind,
+        agentName: String? = nil,
+        toolName: String,
+        category: ToolCategory,
+        activeTitle: String,
+        completedTitle: String,
+        summary: String,
+        argumentsSummary: String? = nil,
+        timestamp: Date = Date(),
+        completedAt: Date? = nil,
+        workingDirectory: String? = nil,
+        status: ToolStatus = .running,
+        duration: Double? = nil,
+        exitCode: Int? = nil,
+        errorMessage: String? = nil,
+        source: EventSource = .harnessHook,
+        sourceDetail: String? = nil,
+        processID: Int32? = nil
+    ) {
+        self.id = id
+        self.sessionID = sessionID
+        self.toolCallID = toolCallID
+        self.agent = agent
+        self.agentName = agentName ?? agent.displayName
+        self.toolName = toolName
+        self.category = category
+        self.activeTitle = activeTitle
+        self.completedTitle = completedTitle
+        self.summary = summary
+        self.argumentsSummary = argumentsSummary
+        self.timestamp = timestamp
+        self.completedAt = completedAt
+        self.workingDirectory = workingDirectory
+        self.status = status
+        self.duration = duration
+        self.exitCode = exitCode
+        self.errorMessage = errorMessage
+        self.source = source
+        self.sourceDetail = sourceDetail
+        self.processID = processID
+    }
+
+    public var displayTitle: String {
+        switch status {
+        case .running:
+            return activeTitle
+        case .failed:
+            return "Failed: \(completedTitle.lowercased())"
+        case .cancelled:
+            return "Cancelled: \(completedTitle.lowercased())"
+        case .completed, .unknown:
+            return completedTitle
+        }
+    }
+
+    public var provenanceDescription: String {
+        if let sourceDetail, !sourceDetail.isEmpty {
+            return "\(source.displayLabel) · \(sourceDetail)"
+        }
+        return source.displayLabel
+    }
+
+    /// Key used to group projects cleanly by last 2 path components or tilde-shortened path.
+    public var shortenedWorkingDirectory: String? {
+        guard let workingDirectory, !workingDirectory.isEmpty else { return nil }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if workingDirectory == home {
+            return "~"
+        }
+        if workingDirectory.hasPrefix(home + "/") {
+            return "~" + workingDirectory.dropFirst(home.count)
+        }
+        return workingDirectory
+    }
+}
