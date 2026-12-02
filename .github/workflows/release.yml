@@ -18,8 +18,6 @@ jobs:
   build-release:
     name: Build macOS Release Assets
     runs-on: macos-15
-    env:
-      KEYCHAIN_PATH: ${{ runner.temp }}/agentstats-signing.keychain-db
 
     steps:
       - name: Checkout repository
@@ -37,21 +35,26 @@ jobs:
 
       - name: Import Developer ID certificate (if configured)
         id: signing
-        if: env.DEVELOPER_CERT_BASE64 != '' && env.DEVELOPER_CERT_PASSWORD != ''
         env:
           DEVELOPER_CERT_BASE64: ${{ secrets.DEVELOPER_CERT_BASE64 }}
           DEVELOPER_CERT_PASSWORD: ${{ secrets.DEVELOPER_CERT_PASSWORD }}
         run: |
-          CERT_PATH="${RUNNER_TEMP}/developer_id.p12"
-          echo "$DEVELOPER_CERT_BASE64" | base64 --decode > "$CERT_PATH"
-          security create-keychain -p "temp-keychain-pass" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "temp-keychain-pass" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -k "$KEYCHAIN_PATH" -P "$DEVELOPER_CERT_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "temp-keychain-pass" "$KEYCHAIN_PATH"
-          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain
-          rm -f "$CERT_PATH"
-          echo "has_cert=true" >> "$GITHUB_OUTPUT"
+          if [ -n "${DEVELOPER_CERT_BASE64:-}" ] && [ -n "${DEVELOPER_CERT_PASSWORD:-}" ]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/agentstats-signing.keychain-db"
+            CERT_PATH="${RUNNER_TEMP}/developer_id.p12"
+            echo "$DEVELOPER_CERT_BASE64" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "temp-keychain-pass" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "temp-keychain-pass" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -k "$KEYCHAIN_PATH" -P "$DEVELOPER_CERT_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "temp-keychain-pass" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain
+            rm -f "$CERT_PATH"
+            echo "has_cert=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Developer ID certificate secrets configured; building ad-hoc release."
+            echo "has_cert=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Run unit tests
         run: swift test
@@ -69,6 +72,7 @@ jobs:
       - name: Clean up temporary signing keychain
         if: always()
         run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/agentstats-signing.keychain-db"
           if [ -f "$KEYCHAIN_PATH" ]; then
             security delete-keychain "$KEYCHAIN_PATH" || true
           fi
