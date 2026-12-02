@@ -16,16 +16,6 @@
 
 ## Install
 
-### Homebrew _(via tap)_
-
-```bash
-brew install --cask nelson960/tap/agentstats
-```
-
-> Uses the companion [`nelson960/homebrew-tap`](https://github.com/nelson960/homebrew-tap) cask ([`packaging/homebrew/agentstats.rb`](packaging/homebrew/agentstats.rb)).
-
-### GitHub Releases
-
 1. Download `AgentStats-v0.1.0-universal.dmg` (or `.zip`) from [Releases](../../releases).
 2. Drag **AgentStats.app** into `/Applications` and launch it.
 3. Open **Settings** (gear icon) and click **Enable** for each agent you want to monitor.
@@ -38,11 +28,18 @@ brew install --cask nelson960/tap/agentstats
 
 ---
 
-## Screenshot
+## Screenshots
 
-<div align="center">
-  <img src="docs/assets/screenshot.png" alt="AgentStats screenshot" width="380" />
-</div>
+<table>
+  <tr>
+    <th align="center">Light Mode</th>
+    <th align="center">Dark Mode</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/assets/screenshot-light.png" alt="AgentStats Light Mode" width="360" /></td>
+    <td align="center"><img src="docs/assets/screenshot-dark.png" alt="AgentStats Dark Mode" width="360" /></td>
+  </tr>
+</table>
 
 ---
 
