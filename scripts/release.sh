@@ -107,11 +107,20 @@ if [ -n "${DEVELOPER_ID_APP:-}" ]; then
   fi
 fi
 
-# Build compressed DMG
-hdiutil create -volname "AgentStats v${VERSION}" \
-  -srcfolder "$DMG_STAGE" \
-  -ov -format UDZO \
-  "$DMG_PATH" >/dev/null
+# Build compressed DMG (retry briefly for Spotlight/Finder locks on CI runners)
+for attempt in 1 2 3; do
+  if hdiutil create -volname "AgentStats v${VERSION}" \
+    -srcfolder "$DMG_STAGE" \
+    -ov -format UDZO \
+    "$DMG_PATH" >/dev/null; then
+    break
+  fi
+  if [ "$attempt" -eq 3 ]; then
+    echo "Error: hdiutil failed to create $DMG_PATH after 3 attempts." >&2
+    exit 1
+  fi
+  sleep 2
+done
 
 if [ -n "${DEVELOPER_ID_APP:-}" ]; then
   codesign --force --timestamp --sign "$DEVELOPER_ID_APP" "$DMG_PATH"
