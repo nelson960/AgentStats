@@ -1,0 +1,44 @@
+# Changelog
+
+All notable changes to AgentStats are documented in this file.
+
+## [0.2.0] - 2026-12-07
+
+### Added
+
+- **Agent Guard window & policy engine** (`Monitor`, `Warn`, and `Protect` modes):
+  - Dedicated **Agent Guard** window (`Incidents` and `Activity Log` tabs) with emergency **Stop** / **Block New Tools** controls, one-time allow exceptions, trusted workspaces, and destination allowlists.
+  - Built-in rule set covering credential paths (`~/.ssh`, cloud credentials, `.env` secrets, keychain/browser data), personal documents and outside-workspace writes, shell/system persistence, git/agent-config tampering, destructive/download-and-execute commands, privilege escalation, unapproved MCP tools, and new public network endpoints.
+  - Safe two-step process stop confirmation (`SIGTERM` -> exit verification, with optional `SIGKILL` escalation and explicit exclusions for protected/unrelated processes) and automatic hook guard pause on clean app quit.
+- **Persistent SQLite History & Activity Log**:
+  - 7-day SQLite full-text searchable activity, affected file/resource, and security-incident history (`~/Library/Application Support/AgentStats/history.sqlite`) with daily JSONL journal recovery, 128 MB retention cap, and CSV/JSON export.
+- **Deep Process, Disk I/O, Network & Model Telemetry**:
+  - Per-agent inspector tabs (`Processes`, `Disk`, `Network`, `Tools`) powered by Darwin `libproc` (`proc_pid_rusage` v4 + socket inspection via `PROC_PIDFDSOCKETINFO`) with CPU %, physical memory footprint (`ri_phys_footprint`), disk read/write totals & throughput, IPv4/IPv6/UDP active/recent socket lifecycle tracking, and PID-reuse validation.
+  - Active/latest model attribution from harness hooks and read-only local transcript/session files for Claude Code, Codex, and Antigravity.
+- **UI, Packaging & Reliability**:
+  - Light and Dark mode refinements, expanded per-agent inspector UI, Settings health badges (`Hook event received` vs `Hooks installed`), asset-catalog app icons (`Assets.xcassets`), single-instance app lease (`AppLivenessLease`), and updated documentation/screenshots.
+  - Styled macOS drag-to-Applications `.dmg` installer layout (`scripts/render_dmg_background.swift`, no extra readme file inside the mounted DMG) and ad-hoc signing fallback in `.github/workflows/release.yml`.
+
+### Fixed
+
+- Prevented false purple `Background worker activity` and `In flight` spikes on idle Codex desktop/VS Code sessions by evaluating `isRuntimeHelperProcess` before truncating long command lines (`readCommandLine`) and scoping `hasNonDesktopCLIWorkload` CPU/disk I/O strictly to non-helper roots.
+- Preserved nested shell commands and multi-file `apply_patch` file operations accurately across activity summaries, history indexing, and guard policy checks.
+- Hardened spool writes (symlink/hard-link/FIFO rejection, user-only `0600`/`0700` permissions), FSEvents tailing across atomic file/directory replacements, and atomic SQLite batch transactions.
+- Improved CI verification (`FakeAgentProbe` cumulative CPU pacing and VM-aware multi-core test bounds).
+
+## [0.1.1] - 2026-12-02
+
+### Fixed
+
+- Removed stale hook detection issues when repairing/uninstalling integrations.
+- Improved Codex activity gating, `FileWatcher` teardown on stop, and popover contrast.
+
+## [0.1.0] - 2026-12-02
+
+### Added
+
+- Initial release of AgentStats: macOS menu bar monitor for Claude Code, Codex, and Antigravity with live 60s activity graph, current/recent tool activity feeds, non-destructive hook setup (`event-forwarder`), and universal (`arm64` + `x86_64`) `.zip`/`.dmg` release packaging.
+
+[0.2.0]: https://github.com/nelson960/AgentStats/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/nelson960/AgentStats/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/nelson960/AgentStats/releases/tag/v0.1.0
