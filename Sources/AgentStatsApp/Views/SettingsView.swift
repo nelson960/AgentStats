@@ -7,9 +7,11 @@ struct SettingsView: View {
     @ObservedObject var preferences: ActivityPreferences
     let onClose: () -> Void
 
+    @Environment(\.openWindow) private var openWindow
     @State private var launchAtLogin: Bool = false
     @State private var copiedPrefs = false
     @State private var refreshed = false
+    @State private var showingProtectConfirm = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -48,6 +50,8 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     monitoringHealthSection
                     Divider()
+                    agentGuardSection
+                    Divider()
                     integrationsSection
                     Divider()
                     generalSection
@@ -55,21 +59,40 @@ struct SettingsView: View {
                     activityPreferencesSection
                 }
                 .padding(14)
-                .background(HideScrollbarsHelper())
             }
-            .scrollIndicators(.hidden)
+            .scrollIndicators(.never)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Divider()
 
-            HStack {
-                Spacer()
-                Button("Quit AgentStats", role: .destructive) {
-                    NSApplication.shared.terminate(nil)
+            HStack(spacing: 8) {
+                if let appIcon = AppDelegate.resolvedAppIcon() {
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 22, height: 22)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("AgentStats")
+                        .font(.caption.weight(.semibold))
+                    if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                        Text("v\(version)")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 Spacer()
+                VStack(alignment: .trailing, spacing: 3) {
+                    Button("Quit AgentStats", role: .destructive) {
+                        AppDelegate.quitExplicitly()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Text("Quitting pauses Guard blocking until relaunch.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -77,7 +100,74 @@ struct SettingsView: View {
         .onAppear {
             launchAtLogin = preferences.isLaunchAtLoginEnabled
             model.refreshIntegrations()
+            model.refreshSecurityState()
         }
+        .alert("Enable Protect Mode?", isPresented: $showingProtectConfirm) {
+            Button("Enable Protect", role: .destructive) {
+                model.setGuardMode(.protect)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Protect mode blocks supported pre-execution tool requests that match enabled Block rules. Monitor and Warn modes never interfere with agent execution.")
+        }
+    }
+
+    private var agentGuardSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("AGENT GUARD")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .tracking(0.6)
+                Spacer()
+                Button("Open Agent Guard") {
+                    model.guardTab = .incidents
+                    openWindow(id: "agent-guard")
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                .buttonStyle(.link)
+                .font(.caption2)
+            }
+
+            HStack {
+                Text("Guard mode")
+                    .font(.caption)
+                Spacer()
+                Picker("Guard mode", selection: Binding(
+                    get: { model.guardPolicy.mode },
+                    set: { next in
+                        if next == .protect && model.guardPolicy.mode != .protect {
+                            showingProtectConfirm = true
+                        } else {
+                            model.setGuardMode(next)
+                        }
+                    }
+                )) {
+                    ForEach(GuardMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 110)
+            }
+
+            Toggle("Pause security monitoring", isOn: Binding(
+                get: { model.guardPolicy.isMonitoringPaused },
+                set: { model.setMonitoringPaused($0) }
+            ))
+            .font(.caption)
+
+            Toggle("Mute alert notifications", isOn: Binding(
+                get: { model.guardPolicy.areNotificationsMuted },
+                set: { model.setNotificationsMuted($0) }
+            ))
+            .font(.caption)
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.035))
+        )
     }
 
     private var monitoringHealthSection: some View {
@@ -96,11 +186,13 @@ struct SettingsView: View {
                         Text(healthSubtitle(summary))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .lineLimit(summary.badge == .disconnected ? 1 : nil)
                     }
                     Spacer()
-                    Text(summary.badge.rawValue)
+                    Text(summary.badge == .disconnected ? "Repair" : summary.badge.rawValue)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(healthColor(summary.badge))
+                        .help(summary.hookStatus.displayText)
                 }
                 .padding(.vertical, 2)
             }
@@ -141,23 +233,29 @@ struct SettingsView: View {
     }
 
     private func healthSubtitle(_ summary: AgentHealthSummary) -> String {
-        if let lastEvent = summary.lastEventAt {
-            return "Last event \(FormatHelpers.relativeTime(from: lastEvent, to: model.nowTick))"
+        switch summary.hookStatus {
+        case .needsRepair(let reason):
+            return reason
+        case .installed:
+            if let lastHook = summary.lastHookEventAt {
+                return "Last hook \(FormatHelpers.relativeTime(from: lastHook, to: model.nowTick))"
+            }
+            return "Waiting for a session hook"
+        case .notInstalled:
+            if summary.agent == .codex && (summary.isProcessRunning || summary.lastEventSource == .sessionLog) {
+                return "Hooks off · Session logs and macOS"
+            }
+            if summary.isProcessRunning {
+                return "Hooks off · macOS observation"
+            }
+            return "Hooks off"
         }
-        if summary.isProcessRunning && summary.badge == .partialCoverage {
-            return summary.agent == .codex
-                ? "Process detected · Session log monitoring"
-                : "Process detected · Hooks not installed"
-        }
-        return "Waiting for a new session"
     }
 
     private func healthColor(_ badge: IntegrationHealthBadge) -> Color {
         switch badge {
         case .hooksConnected: return .green
-        case .partialCoverage: return .orange
-        case .ready: return .secondary
-        case .disconnected: return .red
+        case .partialCoverage, .ready, .hooksInstalled, .disconnected: return .secondary
         }
     }
 
@@ -168,19 +266,15 @@ struct SettingsView: View {
             Image(systemName: "checkmark.circle")
                 .font(.caption)
                 .foregroundStyle(.green)
-        case .partialCoverage:
-            Image(systemName: "exclamationmark.circle")
-                .font(.caption)
-                .foregroundStyle(.orange)
-        case .ready:
+        case .partialCoverage, .ready, .hooksInstalled:
             Circle()
                 .fill(Color.secondary.opacity(0.5))
                 .frame(width: 9, height: 9)
                 .padding(.horizontal, 2)
         case .disconnected:
-            Image(systemName: "xmark.circle")
-                .font(.caption)
-                .foregroundStyle(.red)
+            Image(systemName: "exclamationmark.circle")
+                .font(.system(size: 9))
+                .foregroundStyle(.orange)
         }
     }
 
@@ -192,7 +286,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .tracking(0.6)
                 Spacer()
-                if model.integrations.contains(where: { $0.hookStatus != .notInstalled }) {
+                if !preferences.suspendedHookAgents.isEmpty || model.integrations.contains(where: { $0.hookStatus != .notInstalled }) {
                     Button("Remove All") {
                         model.disableAllIntegrations()
                     }
@@ -202,7 +296,7 @@ struct SettingsView: View {
                 }
             }
 
-            if let error = model.lastErrorMessage {
+            if let error = model.hookErrorMessage ?? model.lastErrorMessage {
                 Text(error)
                     .font(.caption2)
                     .foregroundStyle(.red)
@@ -223,19 +317,31 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                        if let coverage = HarnessDecisionEncoder.coverageMatrix.first(where: { $0.agent == integration.agent }) {
+                            Text(integration.hookStatus == .notInstalled
+                                ? (coverage.hasSessionLogFallback ? "Session logs and macOS observation" : "macOS observation remains active")
+                                : coverage.coverageSummary)
+                                .font(.system(size: 9))
+                                .foregroundStyle(.secondary.opacity(0.85))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
                     }
 
                     Spacer()
 
                     switch integration.hookStatus {
                     case .installed:
-                        Button("Disable") {
+                        Button("Disable Hooks") {
                             model.toggleIntegration(integration.agent, enable: false)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .help(integration.agent == .codex
+                            ? "Stops hooks and hook-based blocking. Codex session logs and macOS observation continue."
+                            : "Stops hooks and hook-based blocking. macOS observation continues.")
                     case .notInstalled:
-                        Button("Enable") {
+                        Button("Enable Hooks") {
                             model.toggleIntegration(integration.agent, enable: true)
                         }
                         .buttonStyle(.borderedProminent)
@@ -250,7 +356,7 @@ struct SettingsView: View {
                             Button("Repair") {
                                 model.toggleIntegration(integration.agent, enable: true)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
                     }
@@ -284,25 +390,12 @@ struct SettingsView: View {
             ))
             .font(.caption)
 
-            Toggle("Show 60-second activity graph", isOn: $preferences.showActivityGraph)
-                .font(.caption)
-
-            Toggle("Show CPU & memory per agent", isOn: $preferences.showCPURAM)
-                .font(.caption)
-
             HStack {
-                Text("Popup height: \(Int(preferences.maxPopupHeight)) pt")
-                    .font(.caption)
-                Spacer()
-                Slider(value: $preferences.maxPopupHeight, in: 460...1040, step: 20)
-                    .frame(width: 140)
-            }
-
-            HStack {
-                Button("Clear Today's Buffer", role: .destructive) {
+                Button("Reset Live Activity") {
                     model.clearToday()
                 }
                 .controlSize(.small)
+                .help("Resets the live activity buffer until relaunch. Saved history stays in Activity Log.")
                 Spacer()
             }
         }
@@ -394,13 +487,21 @@ struct SettingsView: View {
         switch status {
         case .installed: color = .green
         case .notInstalled: color = .secondary
-        case .needsRepair: color = .orange
+        case .needsRepair: color = .secondary
         }
-        return Text(status.displayText)
+        let label: String
+        if case .needsRepair = status {
+            label = "Repair needed"
+        } else {
+            label = status.displayText
+        }
+        return Text(label)
             .font(.system(size: 10, weight: .medium))
             .foregroundStyle(color)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(Capsule().fill(color.opacity(0.14)))
+            .help(status.displayText)
+            .accessibilityLabel(status.displayText)
     }
 }

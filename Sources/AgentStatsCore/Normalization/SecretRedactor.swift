@@ -4,7 +4,7 @@ public enum SecretRedactor {
     private static let patterns: [(regex: NSRegularExpression, replacement: String)] = {
         let specs: [(String, String)] = [
             // Bearer / Authorization headers
-            (#"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s"';]+"#, "$1[REDACTED]"),
+            (#"(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)[^\s"';]+"#, "$1[REDACTED]"),
             (#"(?i)\bbearer\s+[A-Za-z0-9\-._~+/]+=*"#, "Bearer [REDACTED]"),
             // Common API token prefixes
             (#"\bsk-ant-[A-Za-z0-9_-]{10,}\b"#, "[REDACTED]"),
@@ -16,6 +16,7 @@ public enum SecretRedactor {
             (#"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"#, "[REDACTED]"),
             // JWTs (three base64url segments)
             (#"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"#, "[REDACTED_JWT]"),
+            (#"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#, "[REDACTED_PRIVATE_KEY]"),
             // URL embedded credentials https://user:pass@host
             (#"(https?://)([^:\s/@]+):([^@\s/]+)@"#, "$1[REDACTED]@"),
             // Environment / key=value secrets
@@ -51,11 +52,12 @@ public enum SecretRedactor {
             output = output.replacingOccurrences(of: "  ", with: " ")
         }
 
-        if output.count > maxLength {
-            let endIdx = output.index(output.startIndex, offsetBy: max(0, maxLength - 1))
-            return String(output[..<endIdx]) + "…"
-        }
-        return output
+        return truncate(output, maxLength: maxLength)
+    }
+
+    static func truncate(_ text: String, maxLength: Int) -> String {
+        guard text.count > maxLength else { return text }
+        return String(text.prefix(max(0, maxLength - 1))) + "…"
     }
 
     public static func shortenPath(_ path: String, workingDirectory: String? = nil) -> String {

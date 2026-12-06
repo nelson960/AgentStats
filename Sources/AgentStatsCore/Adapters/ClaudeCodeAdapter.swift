@@ -10,16 +10,22 @@ public struct ClaudeCodeAdapter: AgentAdapter {
         hookEventHint: String?,
         receivedAt: Date = Date()
     ) -> HookEnvelope? {
-        let hookEvent = AdapterHelpers.stringValue(json, keys: ["hook_event_name", "hookEventName"])
-            ?? hookEventHint
+        let hookEvent = hookEventHint ?? AdapterHelpers.stringValue(json, keys: ["hook_event_name", "hookEventName"])
             ?? ""
         let sessionID = AdapterHelpers.stringValue(json, keys: ["session_id", "sessionId"]) ?? "claude-default"
         let cwd = AdapterHelpers.stringValue(json, keys: ["cwd", "working_directory"])
         let callID = AdapterHelpers.stringValue(json, keys: ["tool_use_id", "toolUseId", "call_id"])
-        let pid = AdapterHelpers.intValue(json, keys: ["pid"]).map { Int32($0) }
+        let pid = AdapterHelpers.intValue(json, keys: ["pid"]).flatMap { Int32(exactly: $0) }
 
         let phase = mapPhase(hookEvent)
         guard phase != .unknown else { return nil }
+        let model = ReportedModel(AdapterHelpers.stringValue(json, keys: ["to_model", "model"]))
+
+        if phase == .modelUpdate {
+            guard let model else { return nil }
+            return HookEnvelope(receivedAt: receivedAt, agent: .claudeCode, hookEvent: hookEvent,
+                phase: phase, sessionID: sessionID, model: model, workingDirectory: cwd)
+        }
 
         if phase == .sessionStart || phase == .sessionEnd || phase == .stop {
             return HookEnvelope(
@@ -28,6 +34,7 @@ public struct ClaudeCodeAdapter: AgentAdapter {
                 hookEvent: hookEvent,
                 phase: phase,
                 sessionID: sessionID,
+                model: phase == .sessionStart ? model : nil,
                 workingDirectory: cwd,
                 source: .harnessHook,
                 sourceDetail: "Session lifecycle",
@@ -91,7 +98,7 @@ public struct ClaudeCodeAdapter: AgentAdapter {
         }
 
         let toolName = AdapterHelpers.stringValue(json, keys: ["tool_name", "toolName"]) ?? "UnknownTool"
-        let input = AdapterHelpers.dictValue(json, keys: ["tool_input", "toolInput", "input"])
+        let input = AdapterHelpers.hookToolInput(json, agent: agent, toolName: toolName)
         let summaryInfo = ActivitySummaryBuilder.build(
             toolName: toolName,
             input: input,
@@ -121,7 +128,10 @@ public struct ClaudeCodeAdapter: AgentAdapter {
             isInterrupt: isInterrupt,
             source: .harnessHook,
             sourceDetail: summaryInfo.sourceDetail,
-            processID: pid
+            processID: pid,
+            fileOperations: summaryInfo.fileOperations.isEmpty ? nil : summaryInfo.fileOperations,
+            formattedCommand: summaryInfo.formattedCommand,
+            reportedHostname: summaryInfo.reportedHostname
         )
     }
 
@@ -133,6 +143,8 @@ public struct ClaudeCodeAdapter: AgentAdapter {
             return .sessionEnd
         case "userpromptsubmit", "user_prompt_submit":
             return .invocationStart
+        case "postmodelswitch", "post_model_switch":
+            return .modelUpdate
         case "notification":
             return .waitingForPermission
         case "pretooluse", "pre_tool_use":

@@ -7,6 +7,9 @@ public struct ActivitySummary: Equatable, Sendable {
     public let summary: String
     public let argumentsSummary: String?
     public let sourceDetail: String
+    public let fileOperations: [FileOperationRecord]
+    public let formattedCommand: FormattedShellCommand?
+    public let reportedHostname: String?
 
     public init(
         category: ToolCategory,
@@ -14,7 +17,10 @@ public struct ActivitySummary: Equatable, Sendable {
         completedTitle: String,
         summary: String,
         argumentsSummary: String? = nil,
-        sourceDetail: String
+        sourceDetail: String,
+        fileOperations: [FileOperationRecord] = [],
+        formattedCommand: FormattedShellCommand? = nil,
+        reportedHostname: String? = nil
     ) {
         self.category = category
         self.activeTitle = activeTitle
@@ -22,6 +28,9 @@ public struct ActivitySummary: Equatable, Sendable {
         self.summary = summary
         self.argumentsSummary = argumentsSummary
         self.sourceDetail = sourceDetail
+        self.fileOperations = fileOperations
+        self.formattedCommand = formattedCommand
+        self.reportedHostname = reportedHostname
     }
 }
 
@@ -40,56 +49,84 @@ public enum ActivitySummaryBuilder {
         }
 
         if isShellTool(lower) {
-            return buildShell(toolName: toolName, input: input)
+            return buildShell(toolName: toolName, input: input, workingDirectory: workingDirectory)
         }
 
         if isFileReadTool(lower) {
-            let path = extractPath(from: input, cwd: workingDirectory) ?? toolName
+            let raw = extractRawPath(from: input)
+            let path = raw.map { SecretRedactor.shortenPath($0, workingDirectory: workingDirectory) } ?? toolName
+            let ops = raw.map { [makeFileRecord(rawPath: $0, operation: .read, workingDirectory: workingDirectory)] } ?? []
             return ActivitySummary(
                 category: .file,
                 activeTitle: "Reading file",
                 completedTitle: "Read file",
                 summary: SecretRedactor.redact(path, maxLength: 140),
                 argumentsSummary: extractLineRange(from: input),
-                sourceDetail: "Local file operation"
+                sourceDetail: "Local file operation",
+                fileOperations: ops
             )
         }
 
         if isFileDeleteTool(lower) {
-            let path = extractPath(from: input, cwd: workingDirectory) ?? toolName
+            let raw = extractRawPath(from: input)
+            let path = raw.map { SecretRedactor.shortenPath($0, workingDirectory: workingDirectory) } ?? toolName
+            let ops = raw.map { [makeFileRecord(rawPath: $0, operation: .delete, workingDirectory: workingDirectory)] } ?? []
             return ActivitySummary(
                 category: .file,
                 activeTitle: "Deleting file",
                 completedTitle: "Deleted file",
                 summary: SecretRedactor.redact(path, maxLength: 140),
-                sourceDetail: "Local file operation"
+                sourceDetail: "Local file operation",
+                fileOperations: ops
             )
         }
 
         if isFilePatchOrEditTool(lower) {
             if lower == "apply_patch" {
-                let patchTarget = extractApplyPatchTarget(from: input, cwd: workingDirectory) ?? "patch"
-                return ActivitySummary(
-                    category: .file,
-                    activeTitle: "Applying file patch",
-                    completedTitle: "Modified file",
-                    summary: SecretRedactor.redact(patchTarget, maxLength: 140),
-                    sourceDetail: "Local file operation"
-                )
+                let ops = parseApplyPatchOperations(from: input, cwd: workingDirectory)
+                if ops.count > 1 {
+                    let names = ops.prefix(3).map { "\($0.fileName) (\($0.operation.displayVerb))" }
+                    let extra = ops.count > 3 ? ", +\(ops.count - 3) more" : ""
+                    let detailList = ops.prefix(6).map { "\($0.path) (\($0.operation.displayVerb))" }.joined(separator: ", ")
+                    return ActivitySummary(
+                        category: .file,
+                        activeTitle: "Patching \(ops.count) files",
+                        completedTitle: "Modified \(ops.count) files",
+                        summary: SecretRedactor.redact(names.joined(separator: ", ") + extra, maxLength: 140),
+                        argumentsSummary: SecretRedactor.redact(detailList, maxLength: 220),
+                        sourceDetail: "Local file patch",
+                        fileOperations: ops
+                    )
+                } else if let first = ops.first {
+                    let isCreate = first.operation == .create
+                    let isDelete = first.operation == .delete
+                    let verbDone = isCreate ? "Created file" : (isDelete ? "Deleted file" : "Modified file")
+                    return ActivitySummary(
+                        category: .file,
+                        activeTitle: "Applying file patch",
+                        completedTitle: verbDone,
+                        summary: SecretRedactor.redact(first.path, maxLength: 140),
+                        sourceDetail: "Local file patch",
+                        fileOperations: ops
+                    )
+                }
             }
-            let path = extractPath(from: input, cwd: workingDirectory) ?? toolName
+            let raw = extractRawPath(from: input)
+            let path = raw.map { SecretRedactor.shortenPath($0, workingDirectory: workingDirectory) } ?? toolName
             let isWrite = lower == "write" || lower == "write_to_file" || lower == "write_file"
+            let ops = raw.map { [makeFileRecord(rawPath: $0, operation: isWrite ? .create : .edit, workingDirectory: workingDirectory)] } ?? []
             return ActivitySummary(
                 category: .file,
                 activeTitle: isWrite ? "Writing file" : "Modifying file",
                 completedTitle: isWrite ? "Wrote file" : "Modified file",
                 summary: SecretRedactor.redact(path, maxLength: 140),
-                sourceDetail: "Local file operation"
+                sourceDetail: "Local file operation",
+                fileOperations: ops
             )
         }
 
         if isSearchTool(lower) {
-            let pattern = firstString(in: input, keys: ["pattern", "query", "Query", "Pattern", "glob"])
+            let pattern = AdapterHelpers.stringValue(input, keys: ["pattern", "query", "Query", "Pattern", "glob"])
             let dir = extractPath(from: input, cwd: workingDirectory)
             let isCodeSearch = lower.contains("grep") || lower.contains("text")
             let combined: String
@@ -108,7 +145,7 @@ public enum ActivitySummaryBuilder {
         }
 
         if isWebSearchTool(lower) {
-            let query = firstString(in: input, keys: ["query", "Query", "q", "search_query"]) ?? toolName
+            let query = AdapterHelpers.stringValue(input, keys: ["query", "Query", "q", "search_query"]) ?? toolName
             return ActivitySummary(
                 category: .web,
                 activeTitle: "Searching the web",
@@ -119,32 +156,36 @@ public enum ActivitySummaryBuilder {
         }
 
         if isWebFetchTool(lower) {
-            let rawURL = firstString(in: input, keys: ["url", "Url", "uri", "URI"]) ?? toolName
+            let rawURL = AdapterHelpers.stringValue(input, keys: ["url", "Url", "uri", "URI"]) ?? toolName
             let displayURL = formatURLForDisplay(rawURL)
+            let hostname = URL(string: rawURL)?.host
             return ActivitySummary(
                 category: .web,
                 activeTitle: "Fetching web page",
                 completedTitle: "Fetched web page",
                 summary: SecretRedactor.redact(displayURL, maxLength: 140),
-                sourceDetail: "Web request"
+                sourceDetail: "Web request",
+                reportedHostname: hostname
             )
         }
 
         if isBrowserTool(lower) {
-            let target = firstString(in: input, keys: ["url", "Url", "UrlOrAction", "selector", "action"])
+            let target = AdapterHelpers.stringValue(input, keys: ["url", "Url", "UrlOrAction", "selector", "action"])
             let summary = target.map { formatURLForDisplay($0) } ?? toolName
+            let hostname = target.flatMap { URL(string: $0)?.host }
             return ActivitySummary(
                 category: .browser,
                 activeTitle: "Running browser action",
                 completedTitle: "Browser action",
                 summary: SecretRedactor.redact(summary, maxLength: 140),
                 argumentsSummary: toolName,
-                sourceDetail: "Browser automation"
+                sourceDetail: "Browser automation",
+                reportedHostname: hostname
             )
         }
 
         if isSubagentTool(lower) {
-            let role = firstString(in: input, keys: ["Role", "role", "subagent_type", "description", "TypeName", "name"]) ?? toolName
+            let role = AdapterHelpers.stringValue(input, keys: ["Role", "role", "subagent_type", "description", "TypeName", "name"]) ?? toolName
             return ActivitySummary(
                 category: .subagent,
                 activeTitle: "Running subagent",
@@ -155,7 +196,7 @@ public enum ActivitySummaryBuilder {
         }
 
         // Fallback for unrecognized tools: capture original tool name + concise parameter
-        let fallbackArg = firstString(in: input, keys: ["summary", "description", "name", "path", "command", "query", "url"])
+        let fallbackArg = AdapterHelpers.stringValue(input, keys: ["summary", "description", "name", "path", "command", "query", "url"])
         return ActivitySummary(
             category: .other,
             activeTitle: "Running \(toolName)",
@@ -165,12 +206,19 @@ public enum ActivitySummaryBuilder {
         )
     }
 
-    private static func buildShell(toolName: String, input: [String: Any]) -> ActivitySummary {
-        let rawCmd = firstString(in: input, keys: ["command", "CommandLine", "cmd", "script"]) ?? toolName
-        let redactedFull = SecretRedactor.redact(rawCmd, maxLength: 360)
-        let primaryCmd = extractExecutableAndArgs(from: redactedFull)
-        let displayCmd = SecretRedactor.redact(primaryCmd, maxLength: 140)
-        let cmdLower = primaryCmd.lowercased()
+    private static func buildShell(toolName: String, input: [String: Any], workingDirectory: String?) -> ActivitySummary {
+        guard let rawCmd = AdapterHelpers.commandValue(input) else {
+            return ActivitySummary(
+                category: .shell,
+                activeTitle: "Executing shell command",
+                completedTitle: "Executed command",
+                summary: toolName,
+                sourceDetail: "Shell execution"
+            )
+        }
+        let formatted = CommandFormatter.format(rawCmd, workingDirectory: workingDirectory)
+        let displayCmd = formatted.displaySummary
+        let cmdLower = displayCmd.lowercased()
 
         let activeTitle: String
         let completedTitle: String
@@ -210,10 +258,10 @@ public enum ActivitySummaryBuilder {
             detail = "Shell execution"
         }
 
-        let description = firstString(in: input, keys: ["description"])
+        let description = AdapterHelpers.stringValue(input, keys: ["description"])
         let fullDetails: String?
-        if redactedFull != displayCmd {
-            fullDetails = redactedFull
+        if formatted.rawRedactedCommand != displayCmd {
+            fullDetails = formatted.rawRedactedCommand
         } else if let description {
             fullDetails = SecretRedactor.redact(description, maxLength: 200)
         } else {
@@ -226,106 +274,9 @@ public enum ActivitySummaryBuilder {
             completedTitle: completedTitle,
             summary: displayCmd,
             argumentsSummary: fullDetails,
-            sourceDetail: detail
+            sourceDetail: detail,
+            formattedCommand: formatted
         )
-    }
-
-    /// Strips leading `env` and `KEY=VALUE` environment variable prefixes so the row shows
-    /// the actual executable and meaningful arguments while keeping the full command in details.
-    public static func extractExecutableAndArgs(from command: String) -> String {
-        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-
-        var idx = trimmed.startIndex
-        var consumedPrefix = false
-
-        while idx < trimmed.endIndex {
-            while idx < trimmed.endIndex && trimmed[idx].isWhitespace {
-                idx = trimmed.index(after: idx)
-            }
-            guard idx < trimmed.endIndex else { break }
-
-            let tokenStart = idx
-            var inSingle = false
-            var inDouble = false
-            var hasEqualsBeforeQuote = false
-            var sawQuoteOrSpace = false
-
-            while idx < trimmed.endIndex {
-                let ch = trimmed[idx]
-                if ch == "'" && !inDouble {
-                    inSingle.toggle()
-                    sawQuoteOrSpace = true
-                } else if ch == "\"" && !inSingle {
-                    inDouble.toggle()
-                    sawQuoteOrSpace = true
-                } else if ch == "\\" && !inSingle {
-                    let next = trimmed.index(after: idx)
-                    if next < trimmed.endIndex {
-                        idx = next
-                    }
-                } else if ch == "=" && !inSingle && !inDouble && !sawQuoteOrSpace {
-                    hasEqualsBeforeQuote = true
-                } else if ch.isWhitespace && !inSingle && !inDouble {
-                    break
-                }
-                idx = trimmed.index(after: idx)
-            }
-
-            let rawToken = String(trimmed[tokenStart..<idx])
-            let token = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: ";"))
-
-            // Skip common shell boilerplate prefixes (`set -e`, `set -euo pipefail`, `export`, `env`, `KEY=VAL`)
-            if token == "env" || token == "export" {
-                consumedPrefix = true
-                continue
-            }
-            if token == "set" {
-                // Skip `set` and its flag token (`-e`, `-euo`, `pipefail`, `-o`, etc.)
-                consumedPrefix = true
-                while idx < trimmed.endIndex {
-                    while idx < trimmed.endIndex && trimmed[idx].isWhitespace {
-                        idx = trimmed.index(after: idx)
-                    }
-                    guard idx < trimmed.endIndex else { break }
-                    let flagStart = idx
-                    while idx < trimmed.endIndex && !trimmed[idx].isWhitespace {
-                        idx = trimmed.index(after: idx)
-                    }
-                    let nextTok = String(trimmed[flagStart..<idx]).trimmingCharacters(in: CharacterSet(charactersIn: ";"))
-                    if nextTok == "-o" || nextTok.hasPrefix("-") {
-                        continue
-                    }
-                    if nextTok == "pipefail" || nextTok == "errexit" || nextTok == "nounset" {
-                        continue
-                    }
-                    // Rewind to start of real command
-                    idx = flagStart
-                    break
-                }
-                continue
-            }
-            if hasEqualsBeforeQuote && isValidEnvVarAssignment(token) {
-                consumedPrefix = true
-                continue
-            }
-            if (token == "--" || token == "&&" || token == ";") && consumedPrefix {
-                continue
-            }
-
-            let remainder = String(trimmed[tokenStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            return remainder.isEmpty ? trimmed : remainder
-        }
-
-        return trimmed
-    }
-
-    private static func isValidEnvVarAssignment(_ token: String) -> Bool {
-        guard let eqIdx = token.firstIndex(of: "="), eqIdx > token.startIndex else {
-            return false
-        }
-        let key = token[..<eqIdx]
-        return key.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
     }
 
     private static func buildMCP(toolName: String, input: [String: Any]) -> ActivitySummary {
@@ -335,8 +286,8 @@ public enum ActivitySummaryBuilder {
             if parts.count >= 2 {
                 display = "\(parts[0]).\(parts.dropFirst().joined(separator: "_"))"
             }
-        } else if let server = firstString(in: input, keys: ["ServerName", "server", "mcp_server"]),
-                  let tool = firstString(in: input, keys: ["ToolName", "tool"]) {
+        } else if let server = AdapterHelpers.stringValue(input, keys: ["ServerName", "server", "mcp_server"]),
+                  let tool = AdapterHelpers.stringValue(input, keys: ["ToolName", "tool"]) {
             display = "\(server).\(tool)"
         }
 
@@ -389,39 +340,85 @@ public enum ActivitySummaryBuilder {
         ["task", "agent", "invoke_subagent", "subagent", "spawn_agent"].contains(lower)
     }
 
-    private static func extractPath(from input: [String: Any], cwd: String?) -> String? {
-        guard let raw = firstString(in: input, keys: [
+    private static func extractRawPath(from input: [String: Any]) -> String? {
+        AdapterHelpers.stringValue(input, keys: [
             "file_path", "path", "Path", "TargetFile", "target_file", "Target",
             "AbsolutePath", "filePath", "FilePath", "SearchDirectory",
             "SearchPath", "DirectoryPath", "file", "filename", "uri", "URI"
-        ]) else {
+        ])
+    }
+
+    private static func extractPath(from input: [String: Any], cwd: String?) -> String? {
+        guard let raw = extractRawPath(from: input) else {
             return nil
         }
         return SecretRedactor.shortenPath(raw, workingDirectory: cwd)
     }
 
-    private static func extractApplyPatchTarget(from input: [String: Any], cwd: String?) -> String? {
-        if let path = extractPath(from: input, cwd: cwd) {
-            return path
+    static func makeFileRecord(
+        rawPath: String,
+        operation: FileOperationKind,
+        workingDirectory: String?
+    ) -> FileOperationRecord {
+        let shortened = SecretRedactor.shortenPath(rawPath, workingDirectory: workingDirectory)
+        let isOutside: Bool = {
+            guard let cwd = workingDirectory, !cwd.isEmpty else { return false }
+            let expandedRaw = (rawPath as NSString).expandingTildeInPath
+            guard expandedRaw.hasPrefix("/") else { return false }
+            let resolvedTarget = URL(fileURLWithPath: expandedRaw).standardizedFileURL.path
+            let resolvedCwd = URL(fileURLWithPath: cwd).standardizedFileURL.path
+            return resolvedTarget != resolvedCwd && !resolvedTarget.hasPrefix(resolvedCwd.hasSuffix("/") ? resolvedCwd : resolvedCwd + "/")
+        }()
+        return FileOperationRecord(
+            path: SecretRedactor.redact(shortened, maxLength: 240),
+            rawPath: SecretRedactor.redact(rawPath, maxLength: 240),
+            operation: operation,
+            isOutsideWorkspace: isOutside
+        )
+    }
+
+    public static func parseApplyPatchOperations(from input: [String: Any], cwd: String?) -> [FileOperationRecord] {
+        var results: [FileOperationRecord] = []
+        var seen: Set<String> = []
+
+        if let raw = extractRawPath(from: input) {
+            let rec = makeFileRecord(rawPath: raw, operation: .edit, workingDirectory: cwd)
+            seen.insert(rec.id)
+            results.append(rec)
         }
-        guard let patch = firstString(in: input, keys: ["patch", "input", "raw"]) else {
-            return nil
+
+        guard let patch = AdapterHelpers.stringValue(input, keys: ["patch", "input", "raw"]) else {
+            return results
         }
+
+        let mappings: [(String, FileOperationKind)] = [
+            ("*** Add File: ", .create),
+            ("*** Update File: ", .edit),
+            ("*** Delete File: ", .delete),
+            ("*** Move to: ", .rename),
+            ("+++ b/", .edit),
+            ("--- a/", .edit),
+            ("+++ ", .edit),
+            ("--- ", .edit)
+        ]
+
         for line in patch.components(separatedBy: .newlines) {
             let trimmedLine = line.trimmingCharacters(in: .whitespaces)
-            for prefix in [
-                "*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: ",
-                "+++ b/", "--- a/", "+++ ", "--- "
-            ] {
+            for (prefix, op) in mappings {
                 if trimmedLine.hasPrefix(prefix) {
                     let raw = String(trimmedLine.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
                     if !raw.isEmpty && raw != "/dev/null" {
-                        return SecretRedactor.shortenPath(raw, workingDirectory: cwd)
+                        let rec = makeFileRecord(rawPath: raw, operation: op, workingDirectory: cwd)
+                        if !seen.contains(rec.id) {
+                            seen.insert(rec.id)
+                            results.append(rec)
+                        }
                     }
+                    break
                 }
             }
         }
-        return nil
+        return results
     }
 
     private static func extractLineRange(from input: [String: Any]) -> String? {
@@ -444,17 +441,5 @@ public enum ActivitySummaryBuilder {
             return host + path
         }
         return redacted
-    }
-
-    private static func firstString(in dict: [String: Any], keys: [String]) -> String? {
-        for key in keys {
-            if let value = dict[key] as? String {
-                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    return trimmed
-                }
-            }
-        }
-        return nil
     }
 }

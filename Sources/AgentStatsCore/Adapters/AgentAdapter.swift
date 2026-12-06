@@ -28,7 +28,7 @@ public enum AdapterHelpers {
                 return num
             }
             if let num = dict[key] as? Double {
-                return Int(num)
+                if let integer = Int(exactly: num.rounded(.towardZero)) { return integer }
             }
             if let str = dict[key] as? String, let num = Int(str.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 return num
@@ -65,16 +65,30 @@ public enum AdapterHelpers {
         return [:]
     }
 
+    static func hookToolInput(
+        _ json: [String: Any], agent: AgentKind, toolName: String,
+        toolCall: [String: Any]? = nil, forGuard: Bool = false
+    ) -> [String: Any] {
+        let includeNestedInput = forGuard || agent == .antigravity
+        if includeNestedInput {
+            let nested = dictValue(toolCall ?? dictValue(json, keys: ["tool_call", "toolCall"]), keys: ["args", "arguments", "input"])
+            if !nested.isEmpty { return nested }
+        }
+        var keys = ["tool_input", "toolInput"]
+        if includeNestedInput { keys.append("args") }
+        if includeNestedInput || agent == .codex { keys.append("arguments") }
+        keys.append("input")
+        if agent == .codex { return CodexAdapter.decodeCodexArgs(from: json, keys: keys, toolName: toolName) }
+        return dictValue(json, keys: keys)
+    }
+
+    static func commandValue(_ input: [String: Any]) -> String? {
+        stringValue(input, keys: ["command", "CommandLine", "cmd", "script"])
+    }
+
     public static func parseISO8601(_ value: String?) -> Date? {
         guard let value, !value.isEmpty else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: value) {
-            return date
-        }
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        return standard.date(from: value)
+        return try? SpoolPaths.parseTimestamp(value)
     }
 
     public static func extractExitCode(from json: [String: Any]) -> Int? {

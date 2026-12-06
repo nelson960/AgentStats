@@ -38,37 +38,41 @@ public enum EventNormalizer {
 }
 
 public enum SpoolPaths {
+    private static let timestampFormat = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let wholeSecondFormat = Date.ISO8601FormatStyle()
+
+    public static let encodeDate: JSONEncoder.DateEncodingStrategy = .custom { date, encoder in
+        var value = encoder.singleValueContainer()
+        try value.encode(timestampFormat.format(date))
+    }
+
+    public static let decodeDate: JSONDecoder.DateDecodingStrategy = .custom { decoder in
+        let value = try decoder.singleValueContainer()
+        let text = try value.decode(String.self)
+        return try parseTimestamp(text)
+    }
+
+    static func parseTimestamp(_ text: String) throws -> Date {
+        if let date = try? timestampFormat.parse(text) { return date }
+        return try wholeSecondFormat.parse(text)
+    }
+
     public static var defaultSpoolDirectory: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-        return appSupport.appendingPathComponent("AgentStats/spool", isDirectory: true)
+        SecureStorage.spoolDirectory()
     }
 
     public static func spoolFileURL(for date: Date = Date(), in directory: URL = defaultSpoolDirectory) -> URL {
-        let df = DateFormatter()
-        df.calendar = Calendar(identifier: .gregorian)
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM-dd"
-        return directory.appendingPathComponent("\(df.string(from: date)).jsonl", isDirectory: false)
+        directory.appendingPathComponent("\(dayKey(for: date)).jsonl", isDirectory: false)
+    }
+
+    static func dayKey(for date: Date) -> String {
+        let calendar = Calendar(identifier: .gregorian)
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
     }
 
     /// Removes daily spool files older than `retentionDays` to keep local storage bounded.
     public static func pruneOldSpoolFiles(in directory: URL = defaultSpoolDirectory, retentionDays: Int = 7) {
-        let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return
-        }
-        let cutoff = Date().addingTimeInterval(-Double(retentionDays) * 86_400)
-        for url in files where url.pathExtension == "jsonl" {
-            if let values = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
-               let modified = values.contentModificationDate,
-               modified < cutoff {
-                try? fm.removeItem(at: url)
-            }
-        }
+        JournalStore.pruneDirectory(directory, retentionDays: retentionDays, maxTotalBytes: nil)
     }
 }

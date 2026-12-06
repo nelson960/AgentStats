@@ -9,6 +9,8 @@ public enum HookPhase: String, Codable, Sendable {
     case toolStart = "tool_start"
     case toolComplete = "tool_complete"
     case toolFail = "tool_fail"
+    case modelUpdate = "model_update"
+    case toolFileDetails = "tool_file_details"
     case stop = "stop"
     case unknown = "unknown"
 }
@@ -30,6 +32,9 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
     public let activeTitle: String
     public let completedTitle: String
     public let summary: String
+    public let model: ReportedModel?
+    public let turnID: String?
+    public let reportedDuration: TimeInterval?
     public let argumentsSummary: String?
     public let workingDirectory: String?
     public let exitCode: Int?
@@ -38,6 +43,14 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
     public let source: EventSource
     public let sourceDetail: String?
     public let processID: Int32?
+    public let fileOperations: [FileOperationRecord]?
+    public let formattedCommand: FormattedShellCommand?
+    public let reportedHostname: String?
+    public let securityBlocked: Bool?
+    public let securityRuleID: String?
+    public let securityIncidentID: String?
+    public let hookIncident: SecurityIncident?
+    public let ingestedAt: Date?
 
     public init(
         version: Int = 1,
@@ -54,6 +67,9 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
         activeTitle: String = "",
         completedTitle: String = "",
         summary: String = "",
+        model: ReportedModel? = nil,
+        turnID: String? = nil,
+        reportedDuration: TimeInterval? = nil,
         argumentsSummary: String? = nil,
         workingDirectory: String? = nil,
         exitCode: Int? = nil,
@@ -61,7 +77,15 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
         isInterrupt: Bool = false,
         source: EventSource = .harnessHook,
         sourceDetail: String? = nil,
-        processID: Int32? = nil
+        processID: Int32? = nil,
+        fileOperations: [FileOperationRecord]? = nil,
+        formattedCommand: FormattedShellCommand? = nil,
+        reportedHostname: String? = nil,
+        securityBlocked: Bool? = nil,
+        securityRuleID: String? = nil,
+        securityIncidentID: String? = nil,
+        hookIncident: SecurityIncident? = nil,
+        ingestedAt: Date? = nil
     ) {
         self.version = version
         self.id = id
@@ -77,6 +101,9 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
         self.activeTitle = activeTitle
         self.completedTitle = completedTitle
         self.summary = summary
+        self.model = model
+        self.turnID = turnID
+        self.reportedDuration = reportedDuration
         self.argumentsSummary = argumentsSummary
         self.workingDirectory = workingDirectory
         self.exitCode = exitCode
@@ -85,5 +112,13 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
         self.source = source
         self.sourceDetail = sourceDetail
         self.processID = processID
+        self.fileOperations = fileOperations
+        self.formattedCommand = formattedCommand
+        self.reportedHostname = reportedHostname
+        self.securityBlocked = securityBlocked
+        self.securityRuleID = securityRuleID
+        self.securityIncidentID = securityIncidentID
+        self.hookIncident = hookIncident
+        self.ingestedAt = ingestedAt
     }
 }

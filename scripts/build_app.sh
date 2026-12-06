@@ -54,8 +54,28 @@ cp "$OUT_BIN_DIR/event-forwarder" "$MACOS_DIR/event-forwarder"
 chmod +x "$MACOS_DIR/AgentStats" "$MACOS_DIR/event-forwarder"
 
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
-if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
-  cp "$ROOT_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
+ASSET_CATALOG="$ROOT_DIR/Resources/Assets.xcassets"
+APP_ICON_ASSETS="$ASSET_CATALOG/AppIcon.appiconset"
+cp "$APP_ICON_ASSETS/icon_128x128@2x.png" "$RESOURCES_DIR/AppIcon.png"
+TMP_ACTOOL_OUT="$WORK_TMP/actool_out"
+mkdir -p "$TMP_ACTOOL_OUT"
+if xcrun actool "$ASSET_CATALOG" \
+  --compile "$TMP_ACTOOL_OUT" \
+  --output-format human-readable-text \
+  --notices --warnings \
+  --app-icon AppIcon \
+  --output-partial-info-plist "$WORK_TMP/assetcatalog_generated_info.plist" \
+  --platform macosx \
+  --minimum-deployment-target 14.0 >/dev/null &&
+  [ -f "$TMP_ACTOOL_OUT/Assets.car" ] && [ -f "$TMP_ACTOOL_OUT/AppIcon.icns" ]; then
+  cp "$TMP_ACTOOL_OUT/Assets.car" "$TMP_ACTOOL_OUT/AppIcon.icns" "$RESOURCES_DIR/"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIconName string AppIcon" "$CONTENTS_DIR/Info.plist"
+  echo "Compiled app icons from asset catalog."
+else
+  echo "Warning: actool did not produce both app icon formats; building AppIcon.icns with iconutil." >&2
+  mkdir -p "$WORK_TMP/AppIcon.iconset"
+  cp "$APP_ICON_ASSETS"/*.png "$WORK_TMP/AppIcon.iconset/"
+  iconutil -c icns "$WORK_TMP/AppIcon.iconset" -o "$RESOURCES_DIR/AppIcon.icns"
 fi
 if [ -d "$ROOT_DIR/Resources/Icons" ]; then
   mkdir -p "$RESOURCES_DIR/Icons"

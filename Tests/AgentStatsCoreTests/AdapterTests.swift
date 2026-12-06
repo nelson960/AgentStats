@@ -2,6 +2,58 @@ import XCTest
 @testable import AgentStatsCore
 
 final class AdapterTests: XCTestCase {
+    func testPassiveModelMetadataUsesOnlyObservedTranscriptRecords() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let claude = home.appendingPathComponent(".claude/projects/project/thread.jsonl")
+        let antigravity = home.appendingPathComponent(".gemini/antigravity/brain/session/.system_generated/logs/transcript.jsonl")
+        for (file, json) in [
+            (claude, """
+                {"type":"assistant","sessionId":"claude-thread","message":{"model":"custom-model","content":"Do not collect this"}}
+                {"type":"user","message":{"model":"ignore-this"}}
+                """),
+            (antigravity, """
+                {"type":"PLANNER_RESPONSE","model":"gemini-example","response":"Do not collect this"}
+                {"type":"OTHER","model":"ignore-this"}
+                """)
+        ] {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(json.utf8).write(to: file)
+        }
+        let claudeModel = try XCTUnwrap(ModelTranscriptReader.latest(in: home, for: .claudeCode))
+        let antigravityModel = try XCTUnwrap(ModelTranscriptReader.latest(in: home, for: .antigravity))
+        XCTAssertEqual(claudeModel.sessionID, "claude-thread")
+        XCTAssertEqual(antigravityModel.sessionID, "session")
+        XCTAssertEqual(claudeModel.model?.name, "custom-model")
+        XCTAssertEqual(antigravityModel.model?.name, "gemini-example")
+        for envelope in [claudeModel, antigravityModel] {
+            XCTAssertEqual(envelope.phase, .modelUpdate)
+            XCTAssertEqual(envelope.source, .sessionLog)
+            XCTAssertTrue(envelope.summary.isEmpty)
+            XCTAssertNil(envelope.argumentsSummary)
+        }
+    }
+
+    func testClaudeModelSwitchIsMetadata() throws {
+        let event = try XCTUnwrap(ClaudeCodeAdapter().normalizeHookPayload(
+            ["session_id": "session", "hook_event_name": "PostModelSwitch", "to_model": "new-model"],
+            hookEventHint: nil,
+            receivedAt: Date()
+        ))
+        XCTAssertEqual(event.phase, .modelUpdate)
+        XCTAssertEqual(event.model?.name, "new-model")
+    }
+
+    func testOutOfRangeProcessIdentifiersDoNotCrashHookNormalization() throws {
+        for agent in [AgentKind.claudeCode, .codex, .antigravity] {
+            for pid in [Double(Int32.max) + 1, 1e50] {
+                let payload = try JSONSerialization.data(withJSONObject: ["tool_name": "Bash", "pid": pid])
+                let envelope = try XCTUnwrap(EventNormalizer.normalize(agent: agent, hookEventHint: "PreToolUse", jsonData: payload))
+                XCTAssertNil(envelope.processID)
+            }
+        }
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let url = try XCTUnwrap(Bundle.module.url(forResource: name, withExtension: "json", subdirectory: "Fixtures"))
         return try Data(contentsOf: url)
@@ -131,6 +183,34 @@ final class AdapterTests: XCTestCase {
         XCTAssertEqual(logEnv.category, .web)
         XCTAssertEqual(logEnv.summary, "SwiftUI MenuBarExtra window")
         XCTAssertEqual(logEnv.phase, .toolComplete)
+    }
+
+    func testCodexActivityDetailsSurviveASparseStartAndOpaqueExecRemainsOpaque() async throws {
+        let adapter = CodexAdapter()
+        let patch = "*** Begin Patch\n*** Update File: Sources/App.swift\n*** End Patch"
+        let start = try XCTUnwrap(adapter.normalizeHookPayload([
+            "tool_name": "apply_patch", "tool_use_id": "patch-1", "session_id": "test"
+        ], hookEventHint: "PreToolUse"))
+        let finish = try XCTUnwrap(adapter.normalizeHookPayload([
+            "tool_name": "apply_patch", "tool_use_id": "patch-1", "session_id": "test", "tool_input": patch
+        ], hookEventHint: "PostToolUse"))
+
+        let store = EventStore()
+        let result = await store.ingestBatch([start, finish])
+        XCTAssertEqual(result.count, 2)
+        XCTAssertEqual(result.last?.id, start.id)
+        XCTAssertEqual(result.last?.status, .completed)
+        XCTAssertEqual(result.last?.fileOperations?.map(\.path), ["Sources/App.swift"])
+        XCTAssertEqual(result.last?.summary, "Sources/App.swift")
+
+        let direct = #"{"type":"codex.tool_call","tool":"exec_command","call_id":"shell-1","arguments":"{\"cmd\":\"git status\"}"}"#
+        XCTAssertEqual(adapter.parseSessionLogLine(direct, sessionIDHint: "test")?.formattedCommand?.rawRedactedCommand, "git status")
+        let exec = #"{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"exec-1","input":"await tools.exec_command({cmd: 'git status'})"}}"#
+        let opaque = try XCTUnwrap(adapter.parseSessionLogLine(exec, sessionIDHint: "test"))
+        XCTAssertEqual(opaque.category, .other)
+        XCTAssertEqual(opaque.summary, "exec")
+        XCTAssertNil(opaque.formattedCommand)
+        XCTAssertNil(opaque.fileOperations)
     }
 
     func testAntigravityFixture() throws {

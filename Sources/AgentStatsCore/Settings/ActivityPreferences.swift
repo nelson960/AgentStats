@@ -193,6 +193,8 @@ public final class ActivityPreferences: ObservableObject, @unchecked Sendable {
         static let toolFilter = "agentstats.toolFilter"
         static let statusFilter = "agentstats.statusFilter"
         static let maxPopupHeight = "agentstats.maxPopupHeight"
+        static let suspendedHookAgents = "agentstats.suspendedHookAgents"
+        static let hookCleanupError = "agentstats.hookCleanupError"
     }
 
     private let defaults: UserDefaults
@@ -257,7 +259,7 @@ public final class ActivityPreferences: ObservableObject, @unchecked Sendable {
         if defaults.object(forKey: Keys.showCPURAM) != nil {
             self.showCPURAM = defaults.bool(forKey: Keys.showCPURAM)
         } else {
-            self.showCPURAM = false
+            self.showCPURAM = true
         }
 
         if let rawFields = defaults.stringArray(forKey: Keys.visibleFields) {
@@ -324,5 +326,25 @@ public final class ActivityPreferences: ObservableObject, @unchecked Sendable {
         } else {
             try SMAppService.mainApp.unregister()
         }
+    }
+
+    // MARK: - Suspended Hooks Across Quit / Relaunch
+
+    public func saveSuspendedHookAgents(_ agents: [AgentKind]) {
+        let raw = agents.map(\.rawValue)
+        if raw.isEmpty {
+            defaults.removeObject(forKey: Keys.suspendedHookAgents)
+        } else {
+            defaults.set(raw, forKey: Keys.suspendedHookAgents)
+        }
+    }
+
+    public var suspendedHookAgents: [AgentKind] {
+        (defaults.stringArray(forKey: Keys.suspendedHookAgents) ?? []).compactMap(AgentKind.init(rawValue:))
+    }
+
+    public var hookCleanupError: String? {
+        get { defaults.string(forKey: Keys.hookCleanupError) }
+        set { defaults.set(newValue, forKey: Keys.hookCleanupError) }
     }
 }

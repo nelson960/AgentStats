@@ -10,6 +10,14 @@ public struct RawProcessRecord: Equatable, Sendable {
     public let workingDirectory: String?
     public let cpuTimeNanoseconds: UInt64
     public let residentBytes: UInt64
+    public let startTimeSeconds: UInt64
+    public let startTimeMicroseconds: UInt64
+    public let userID: UInt32
+    public let diskReadBytes: UInt64
+    public let diskWrittenBytes: UInt64
+    public let rssBytes: UInt64
+    public let isMemoryAvailable: Bool
+    public let isDiskIOAvailable: Bool
 
     public init(
         pid: Int32,
@@ -19,7 +27,15 @@ public struct RawProcessRecord: Equatable, Sendable {
         commandLine: String? = nil,
         workingDirectory: String? = nil,
         cpuTimeNanoseconds: UInt64 = 0,
-        residentBytes: UInt64 = 0
+        residentBytes: UInt64 = 0,
+        startTimeSeconds: UInt64 = 0,
+        startTimeMicroseconds: UInt64 = 0,
+        userID: UInt32 = 0,
+        diskReadBytes: UInt64 = 0,
+        diskWrittenBytes: UInt64 = 0,
+        rssBytes: UInt64 = 0,
+        isMemoryAvailable: Bool = true,
+        isDiskIOAvailable: Bool = true
     ) {
         self.pid = pid
         self.parentPID = parentPID
@@ -29,257 +45,280 @@ public struct RawProcessRecord: Equatable, Sendable {
         self.workingDirectory = workingDirectory
         self.cpuTimeNanoseconds = cpuTimeNanoseconds
         self.residentBytes = residentBytes
+        self.startTimeSeconds = startTimeSeconds
+        self.startTimeMicroseconds = startTimeMicroseconds
+        self.userID = userID
+        self.diskReadBytes = diskReadBytes
+        self.diskWrittenBytes = diskWrittenBytes
+        self.rssBytes = rssBytes
+        self.isMemoryAvailable = isMemoryAvailable
+        self.isDiskIOAvailable = isDiskIOAvailable
     }
 }
 
-/// Lightweight macOS process & child-process monitor backed by Darwin `libproc` and `sysctl`.
+/// Lightweight macOS process & child-process monitor backed by Darwin `libproc` (`proc_pid_rusage` V4 + `sysctl`).
 /// Never counts OS-observed subprocesses as harness tool calls.
 public final class ProcessMonitor: @unchecked Sendable {
-    private struct CPUSample {
-        let cpuNanoseconds: UInt64
-        let timestamp: Date
+    public struct PIDMetricSample: Equatable, Sendable {
+        public let cpuNanoseconds: UInt64
+        public let diskReadBytes: UInt64
+        public let diskWrittenBytes: UInt64
+        public let startTimeSeconds: UInt64
+        public let startTimeMicroseconds: UInt64
+        public let timestamp: Date
+
+        public init(
+            cpuNanoseconds: UInt64,
+            diskReadBytes: UInt64 = 0,
+            diskWrittenBytes: UInt64 = 0,
+            startTimeSeconds: UInt64 = 0,
+            startTimeMicroseconds: UInt64 = 0,
+            timestamp: Date
+        ) {
+            self.cpuNanoseconds = cpuNanoseconds
+            self.diskReadBytes = diskReadBytes
+            self.diskWrittenBytes = diskWrittenBytes
+            self.startTimeSeconds = startTimeSeconds
+            self.startTimeMicroseconds = startTimeMicroseconds
+            self.timestamp = timestamp
+        }
     }
 
-    private var previousSamples: [Int32: CPUSample] = [:]
+    private static let machTimebaseScale: Double = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        guard info.denom != 0 else { return 1.0 }
+        return Double(info.numer) / Double(info.denom)
+    }()
+
+    private var previousSamples: [Int32: PIDMetricSample] = [:]
+    private let socketTracker = SocketTracker()
     private let lock = NSLock()
     private let ownPID = ProcessInfo.processInfo.processIdentifier
 
     public init() {}
 
-    public func sampleAgents(networkAgents: Set<AgentKind> = []) -> [AgentKind: AgentProcessSnapshot] {
+    public func sampleAgents(
+        networkAgents: Set<AgentKind> = [],
+        classifier: ((RawProcessRecord) -> AgentKind?) = ProcessMonitor.classifyAgent
+    ) -> [AgentKind: AgentProcessSnapshot] {
         let now = Date()
         let raw = collectRawProcesses()
+        let metricTimestamp = Date(timeIntervalSinceReferenceDate: ProcessInfo.processInfo.systemUptime)
+        let baseSnapshots = lock.withLock {
+            let (snapshots, nextSamples) = Self.buildSnapshots(
+                from: raw,
+                previousSamples: previousSamples,
+                now: metricTimestamp,
+                ownPID: ownPID,
+                classifier: classifier,
+                measuredBy: measureProcess
+            )
+            previousSamples = nextSamples
+            return snapshots
+        }
 
-        lock.lock()
-        let (baseSnapshots, nextSamples) = Self.buildSnapshots(
-            from: raw,
-            previousSamples: previousSamples,
-            now: now,
-            ownPID: ownPID
-        )
-        previousSamples = nextSamples
-        lock.unlock()
+        var sampledSocketsByAgent: [AgentKind: [ObservedNetworkConnection]] = [:]
+        for (agent, snap) in baseSnapshots where snap.isRunning && networkAgents.contains(agent) {
+            sampledSocketsByAgent[agent] = collectNetworkConnections(for: snap.allObservedProcesses, now: now)
+        }
+
+        for agent in networkAgents where sampledSocketsByAgent[agent] == nil {
+            sampledSocketsByAgent[agent] = []
+        }
+        let trackedSockets = socketTracker.mergeSample(sampledSocketsByAgent, now: now)
 
         var enriched = baseSnapshots
         for (agent, snap) in baseSnapshots where snap.isRunning {
-            let enrichedRoots = snap.rootProcesses.map { enrichProcessMetadata($0) }
-            let enrichedChildren = snap.childProcesses.map { enrichProcessMetadata($0) }
-            var sockets: [ObservedNetworkConnection] = []
-            if networkAgents.contains(agent) {
-                var pidsAndNames: [(pid: Int32, name: String)] = enrichedRoots.map { ($0.pid, $0.name) }
-                pidsAndNames.append(contentsOf: enrichedChildren.map { ($0.pid, $0.name) })
-                sockets = collectNetworkConnections(for: pidsAndNames)
-            }
+            let networkSampled = networkAgents.contains(agent)
             enriched[agent] = AgentProcessSnapshot(
                 agent: snap.agent,
                 rootPIDs: snap.rootPIDs,
-                rootProcesses: enrichedRoots,
-                childProcesses: enrichedChildren,
-                networkConnections: sockets,
+                rootProcesses: snap.rootProcesses,
+                childProcesses: snap.childProcesses,
+                networkConnections: networkSampled ? (trackedSockets[agent] ?? []) : [],
                 totalCPUPercent: snap.totalCPUPercent,
                 totalMemoryBytes: snap.totalMemoryBytes,
+                totalDiskReadBytes: snap.totalDiskReadBytes,
+                totalDiskWrittenBytes: snap.totalDiskWrittenBytes,
+                diskReadBytesPerSec: snap.diskReadBytesPerSec,
+                diskWriteBytesPerSec: snap.diskWriteBytesPerSec,
+                isCPUSampled: snap.isCPUSampled,
+                isMemoryAvailable: snap.isMemoryAvailable,
+                isDiskIOAvailable: snap.isDiskIOAvailable,
+                isNetworkSampled: networkSampled,
                 isRunning: snap.isRunning
             )
         }
         return enriched
     }
 
-    public func sampleSelfMetrics() -> (cpuPercent: Double, residentBytes: UInt64) {
-        var taskInfo = proc_taskinfo()
-        let taskSize = Int32(MemoryLayout<proc_taskinfo>.size)
-        guard proc_pidinfo(ownPID, PROC_PIDTASKINFO, 0, &taskInfo, taskSize) == taskSize else {
-            return (0, 0)
-        }
-        let now = Date()
-        let cpuNs = taskInfo.pti_total_user + taskInfo.pti_total_system
-        var cpuPct: Double = 0
-
-        lock.lock()
-        if let prev = previousSamples[ownPID] {
-            let wallDelta = now.timeIntervalSince(prev.timestamp)
-            if wallDelta > 0.05 && cpuNs >= prev.cpuNanoseconds {
-                let cpuDeltaSec = Double(cpuNs - prev.cpuNanoseconds) / 1_000_000_000.0
-                cpuPct = min(1600.0, max(0, (cpuDeltaSec / wallDelta) * 100.0))
-            }
-        }
-        previousSamples[ownPID] = CPUSample(cpuNanoseconds: cpuNs, timestamp: now)
-        lock.unlock()
-
-        return (cpuPct, taskInfo.pti_resident_size)
-    }
-
-    /// Pure deterministic builder used by both live sampling and unit tests.
     public static func buildSnapshots(
         from processes: [RawProcessRecord],
         previousSamples: [Int32: (cpuNs: UInt64, date: Date)] = [:],
         now: Date = Date(),
         ownPID: Int32 = -1
     ) -> ([AgentKind: AgentProcessSnapshot], [Int32: (cpuNs: UInt64, date: Date)]) {
-        // Adapt internal tuple helper
-        var nextSamples: [Int32: (cpuNs: UInt64, date: Date)] = [:]
-        var cpuByPID: [Int32: Double] = [:]
-
-        for proc in processes {
-            nextSamples[proc.pid] = (proc.cpuTimeNanoseconds, now)
-            if let prev = previousSamples[proc.pid] {
-                let wallDelta = now.timeIntervalSince(prev.date)
-                if wallDelta > 0.05 && proc.cpuTimeNanoseconds >= prev.cpuNs {
-                    let cpuDeltaSec = Double(proc.cpuTimeNanoseconds - prev.cpuNs) / 1_000_000_000.0
-                    cpuByPID[proc.pid] = min(1600.0, max(0, (cpuDeltaSec / wallDelta) * 100.0))
-                }
-            }
+        let mapped = previousSamples.mapValues {
+            PIDMetricSample(cpuNanoseconds: $0.cpuNs, timestamp: $0.date)
         }
+        let (snapshots, nextMapped) = buildSnapshotsWithRates(
+            from: processes,
+            previousSamples: mapped,
+            now: now,
+            ownPID: ownPID
+        )
+        let reverted = nextMapped.mapValues { ($0.cpuNanoseconds, $0.timestamp) }
+        return (snapshots, reverted)
+    }
 
-        let byPID = Dictionary(uniqueKeysWithValues: processes.map { ($0.pid, $0) })
+    /// Pure deterministic builder calculating CPU %, physical memory footprint, Disk R/W totals & throughput rates.
+    public static func buildSnapshotsWithRates(
+        from processes: [RawProcessRecord],
+        previousSamples: [Int32: PIDMetricSample] = [:],
+        now: Date = Date(),
+        ownPID: Int32 = -1,
+        classifier: (RawProcessRecord) -> AgentKind? = ProcessMonitor.classifyAgent
+    ) -> ([AgentKind: AgentProcessSnapshot], [Int32: PIDMetricSample]) {
+        buildSnapshots(from: processes, previousSamples: previousSamples, now: now, ownPID: ownPID,
+                       classifier: classifier, measuredBy: { $0 })
+    }
+
+    private static func buildSnapshots(
+        from processes: [RawProcessRecord],
+        previousSamples: [Int32: PIDMetricSample],
+        now: Date,
+        ownPID: Int32,
+        classifier: (RawProcessRecord) -> AgentKind?,
+        measuredBy: (RawProcessRecord) -> RawProcessRecord?
+    ) -> ([AgentKind: AgentProcessSnapshot], [Int32: PIDMetricSample]) {
+        let byPID = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
         var childrenByPPID: [Int32: [RawProcessRecord]] = [:]
         for proc in processes where proc.pid != proc.parentPID && proc.pid != ownPID {
             childrenByPPID[proc.parentPID, default: []].append(proc)
         }
 
-        // Identify root agent PIDs
-        var rootsByAgent: [AgentKind: [RawProcessRecord]] = [:]
+        var classified: [Int32: AgentKind] = [:]
         for proc in processes where proc.pid != ownPID {
-            if let agent = classifyAgent(proc) {
-                // Skip if parent is already classified as the same agent (avoid duplicate tree roots)
-                if let parent = byPID[proc.parentPID], classifyAgent(parent) == agent {
-                    continue
+            classified[proc.pid] = classifier(proc)
+        }
+
+        var rootsByAgent: [AgentKind: [RawProcessRecord]] = [:]
+        for proc in processes {
+            guard let agent = classified[proc.pid] else { continue }
+            var ancestorPID = proc.parentPID
+            var ancestors: Set<Int32> = [proc.pid]
+            var owner: AgentKind?
+            while let ancestor = byPID[ancestorPID], ancestors.insert(ancestorPID).inserted {
+                if let ancestorAgent = classified[ancestorPID] {
+                    owner = ancestorAgent
+                    break
                 }
+                ancestorPID = ancestor.parentPID
+            }
+            if owner != agent {
                 rootsByAgent[agent, default: []].append(proc)
             }
         }
-
+        let rootPIDs = Set(rootsByAgent.values.flatMap { $0.map(\.pid) })
         var result: [AgentKind: AgentProcessSnapshot] = [:]
+        var nextSamples: [Int32: PIDMetricSample] = [:]
+
         for agent in [AgentKind.claudeCode, .codex, .antigravity] {
-            let roots = rootsByAgent[agent] ?? []
-            guard !roots.isEmpty else {
-                result[agent] = AgentProcessSnapshot(agent: agent, isRunning: false)
-                continue
-            }
-
+            let roots = (rootsByAgent[agent] ?? []).sorted { $0.pid < $1.pid }
+            var stack = roots.reversed().map { (process: $0, depth: -1) }
             var visited: Set<Int32> = []
-            var rootProcs: [ObservedProcess] = []
-            var childList: [ObservedProcess] = []
-            var totalCPU: Double = 0
-            var totalMem: UInt64 = 0
+            var rootProcesses: [ObservedProcess] = []
+            var childProcesses: [ObservedProcess] = []
+            var readRate = 0.0
+            var writeRate = 0.0
 
-            for root in roots {
-                visited.insert(root.pid)
-                let rootCPU = cpuByPID[root.pid] ?? 0
-                totalCPU += rootCPU
-                totalMem += root.residentBytes
-
-                rootProcs.append(
-                    ObservedProcess(
-                        pid: root.pid,
-                        parentPID: root.parentPID,
-                        name: root.name,
-                        executablePath: root.executablePath,
-                        commandLine: root.commandLine,
-                        workingDirectory: root.workingDirectory,
-                        cpuPercent: rootCPU,
-                        memoryBytes: root.residentBytes,
-                        depth: 0,
-                        isRuntimeHelper: isRuntimeHelperProcess(name: root.name, executablePath: root.executablePath, commandLine: root.commandLine)
-                    )
+            while let (candidate, depth) = stack.popLast() {
+                guard visited.insert(candidate.pid).inserted else { continue }
+                let children = (childrenByPPID[candidate.pid] ?? []).filter { !rootPIDs.contains($0.pid) }
+                stack.append(contentsOf: children.sorted { $0.pid > $1.pid }.map { ($0, depth + 1) })
+                guard candidate.pid != ownPID,
+                      candidate.executablePath.map({ URL(fileURLWithPath: $0).lastPathComponent }) != "event-forwarder",
+                      let process = measuredBy(candidate) else { continue }
+                let sample = PIDMetricSample(
+                    cpuNanoseconds: process.cpuTimeNanoseconds,
+                    diskReadBytes: process.diskReadBytes,
+                    diskWrittenBytes: process.diskWrittenBytes,
+                    startTimeSeconds: process.startTimeSeconds,
+                    startTimeMicroseconds: process.startTimeMicroseconds,
+                    timestamp: now
                 )
-
-                // Traverse descendants up to depth 3
-                collectChildren(
-                    parentPID: root.pid,
-                    depth: 0,
-                    maxDepth: 3,
-                    childrenByPPID: childrenByPPID,
-                    cpuByPID: cpuByPID,
-                    visited: &visited,
-                    output: &childList,
-                    totalCPU: &totalCPU,
-                    totalMem: &totalMem
+                var cpu: Double?
+                var processReadRate: Double?
+                var processWriteRate: Double?
+                if let previous = previousSamples[process.pid],
+                   previous.startTimeSeconds == 0 || (
+                       previous.startTimeSeconds == sample.startTimeSeconds &&
+                       previous.startTimeMicroseconds == sample.startTimeMicroseconds
+                   ) {
+                    let elapsed = now.timeIntervalSince(previous.timestamp)
+                    if elapsed > 0.05 {
+                        if process.isMemoryAvailable && sample.cpuNanoseconds >= previous.cpuNanoseconds {
+                            cpu = Double(sample.cpuNanoseconds - previous.cpuNanoseconds) / elapsed / 10_000_000
+                        }
+                        if process.isDiskIOAvailable && sample.diskReadBytes >= previous.diskReadBytes {
+                            processReadRate = Double(sample.diskReadBytes - previous.diskReadBytes) / elapsed
+                        }
+                        if process.isDiskIOAvailable && sample.diskWrittenBytes >= previous.diskWrittenBytes {
+                            processWriteRate = Double(sample.diskWrittenBytes - previous.diskWrittenBytes) / elapsed
+                        }
+                    }
+                }
+                readRate += processReadRate ?? 0
+                writeRate += processWriteRate ?? 0
+                if process.isMemoryAvailable || process.isDiskIOAvailable { nextSamples[process.pid] = sample }
+                let observed = ObservedProcess(
+                    pid: process.pid,
+                    parentPID: process.parentPID,
+                    name: process.name,
+                    executablePath: process.executablePath,
+                    commandLine: process.commandLine.map { SecretRedactor.truncate($0, maxLength: 140) },
+                    workingDirectory: process.workingDirectory,
+                    cpuPercent: cpu ?? 0,
+                    memoryBytes: process.residentBytes,
+                    depth: max(0, depth),
+                    isRuntimeHelper: isRuntimeHelperProcess(name: process.name, executablePath: process.executablePath, commandLine: process.commandLine),
+                    startTimeSeconds: process.startTimeSeconds,
+                    startTimeMicroseconds: process.startTimeMicroseconds,
+                    userID: process.userID,
+                    diskReadBytes: process.diskReadBytes,
+                    diskWrittenBytes: process.diskWrittenBytes,
+                    diskReadBytesPerSec: processReadRate,
+                    diskWriteBytesPerSec: processWriteRate,
+                    rssBytes: process.rssBytes,
+                    isCPUSampled: cpu != nil,
+                    isMemoryAvailable: process.isMemoryAvailable,
+                    isDiskIOAvailable: process.isDiskIOAvailable
                 )
+                if depth < 0 { rootProcesses.append(observed) }
+                else { childProcesses.append(observed) }
             }
 
+            let observed = rootProcesses + childProcesses
             result[agent] = AgentProcessSnapshot(
                 agent: agent,
-                rootPIDs: roots.map(\.pid),
-                rootProcesses: rootProcs,
-                childProcesses: Array(childList.prefix(16)),
-                networkConnections: [],
-                totalCPUPercent: totalCPU,
-                totalMemoryBytes: totalMem,
-                isRunning: true
+                rootPIDs: rootProcesses.map(\.pid),
+                rootProcesses: rootProcesses,
+                childProcesses: childProcesses,
+                totalCPUPercent: observed.reduce(0) { $0 + $1.cpuPercent },
+                totalMemoryBytes: observed.reduce(0) { $0 + $1.memoryBytes },
+                totalDiskReadBytes: observed.reduce(0) { $0 + $1.diskReadBytes },
+                totalDiskWrittenBytes: observed.reduce(0) { $0 + $1.diskWrittenBytes },
+                diskReadBytesPerSec: readRate,
+                diskWriteBytesPerSec: writeRate,
+                isCPUSampled: observed.contains(where: \.isCPUSampled),
+                isMemoryAvailable: observed.contains(where: \.isMemoryAvailable),
+                isDiskIOAvailable: observed.contains(where: \.isDiskIOAvailable),
+                isNetworkSampled: false,
+                isRunning: !rootProcesses.isEmpty
             )
         }
-
         return (result, nextSamples)
-    }
-
-    private static func buildSnapshots(
-        from processes: [RawProcessRecord],
-        previousSamples: [Int32: CPUSample],
-        now: Date,
-        ownPID: Int32
-    ) -> ([AgentKind: AgentProcessSnapshot], [Int32: CPUSample]) {
-        let converted = previousSamples.mapValues { ($0.cpuNanoseconds, $0.timestamp) }
-        let (snapshots, nextRaw) = buildSnapshots(
-            from: processes,
-            previousSamples: converted,
-            now: now,
-            ownPID: ownPID
-        )
-        let nextSamples = nextRaw.mapValues { CPUSample(cpuNanoseconds: $0.cpuNs, timestamp: $0.date) }
-        return (snapshots, nextSamples)
-    }
-
-    private static func collectChildren(
-        parentPID: Int32,
-        depth: Int,
-        maxDepth: Int,
-        childrenByPPID: [Int32: [RawProcessRecord]],
-        cpuByPID: [Int32: Double],
-        visited: inout Set<Int32>,
-        output: inout [ObservedProcess],
-        totalCPU: inout Double,
-        totalMem: inout UInt64
-    ) {
-        guard depth < maxDepth else { return }
-        let direct = (childrenByPPID[parentPID] ?? []).sorted { $0.pid < $1.pid }
-        for child in direct {
-            guard !visited.contains(child.pid) else { continue }
-            visited.insert(child.pid)
-
-            let cpu = cpuByPID[child.pid] ?? 0
-            totalCPU += cpu
-            totalMem += child.residentBytes
-
-            // Skip agentstats's own forwarder
-            if !child.name.lowercased().contains("event-forwarder") {
-                output.append(
-                    ObservedProcess(
-                        pid: child.pid,
-                        parentPID: child.parentPID,
-                        name: child.name,
-                        executablePath: child.executablePath,
-                        commandLine: child.commandLine,
-                        workingDirectory: child.workingDirectory,
-                        cpuPercent: cpu,
-                        memoryBytes: child.residentBytes,
-                        depth: depth,
-                        isRuntimeHelper: isRuntimeHelperProcess(name: child.name, executablePath: child.executablePath, commandLine: child.commandLine)
-                    )
-                )
-            }
-
-            collectChildren(
-                parentPID: child.pid,
-                depth: depth + 1,
-                maxDepth: maxDepth,
-                childrenByPPID: childrenByPPID,
-                cpuByPID: cpuByPID,
-                visited: &visited,
-                output: &output,
-                totalCPU: &totalCPU,
-                totalMem: &totalMem
-            )
-        }
     }
 
     public static func classifyAgent(_ proc: RawProcessRecord) -> AgentKind? {
@@ -287,16 +326,24 @@ public final class ProcessMonitor: @unchecked Sendable {
         let pathLower = (proc.executablePath ?? "").lowercased()
         let cmdLower = (proc.commandLine ?? "").lowercased()
 
-        // Never match AgentStats itself or its hook forwarder
+        // Never match AgentStats itself, its hook forwarder, or web browsers
         if nameLower.contains("agentstats") || nameLower.contains("event-forwarder") || pathLower.contains("agentstats") {
             return nil
         }
+        if pathLower.contains("/google chrome.app/") || pathLower.contains("/safari.app/") ||
+            pathLower.contains("/firefox.app/") || pathLower.contains("/arc.app/") || pathLower.contains("/brave browser.app/") {
+            return nil
+        }
 
-        if nameLower == "claude" || pathLower.hasSuffix("/claude") || cmdLower.contains("@anthropic-ai/claude-code") {
+        if nameLower == "claude" || pathLower.hasSuffix("/claude") || pathLower.contains("/claude.app/") || cmdLower.contains("@anthropic-ai/claude-code") {
             return .claudeCode
         }
         if nameLower == "codex" || pathLower.hasSuffix("/codex") || pathLower.contains("/codex.app/") ||
-            nameLower.contains("codex-app") || cmdLower.contains("@openai/codex") {
+            nameLower.contains("codex-app") || nameLower.contains("codex (aperitif") ||
+            nameLower.hasPrefix("codex-") || cmdLower.contains("@openai/codex") ||
+            nameLower == "chatgpt" || nameLower.hasPrefix("chatgpt ") ||
+            nameLower.contains("(chatgpt") || pathLower.contains("/chatgpt.app/") ||
+            pathLower.contains("/codex computer use.app/") || nameLower == "skycomputeruseservice" {
             return .codex
         }
         if nameLower == "antigravity" || pathLower.contains("/antigravity.app/") ||
@@ -310,27 +357,50 @@ public final class ProcessMonitor: @unchecked Sendable {
         let lowerName = name.lowercased()
         let lowerPath = (executablePath ?? "").lowercased()
         let lowerCmd = (commandLine ?? "").lowercased()
-        if lowerName.contains("helper") || lowerName.contains("crashpad") || lowerName == "shipit" || lowerName == "electron" {
+        if lowerName.contains("helper") || lowerName.contains("crashpad") || lowerName == "shipit" ||
+            lowerName == "electron" || lowerName.contains("aperitif") {
             return true
         }
-        if lowerName.contains("language_server") || lowerPath.contains("chrome_crashpad_handler") {
+        if lowerName.contains("language_server") || lowerPath.contains("chrome_crashpad_handler") ||
+            lowerName == "bare-modifier-monitor" || lowerName == "skycomputeruseservice" ||
+            lowerName == "codex-code-mode-host" || lowerName == "node_repl" || lowerName == "spawn-helper" {
+            return true
+        }
+        // Bundled desktop host sub-runtimes and helper services (Frameworks/Resources/Helpers inside .app bundles)
+        if lowerPath.contains("/contents/frameworks/") || lowerPath.contains("/contents/resources/") ||
+            lowerPath.contains("/contents/helpers/") || lowerPath.contains("/codex computer use.app/") ||
+            lowerPath.contains("/codex/artifact-sessions/") || lowerPath.contains("/cua_node/") ||
+            lowerPath.contains("/codex-cli/") {
+            return true
+        }
+        if (lowerName == "codex" || lowerPath.hasSuffix("/codex")) && lowerCmd.contains("app-server") {
             return true
         }
         if lowerName.hasSuffix("-lsp") || lowerName == "rust-analyzer" || lowerName == "clangd" || lowerName == "pyright" {
             return true
         }
-        // Persistent MCP / language-server daemons (e.g. Flutter/Dart MCP server)
+        // Persistent MCP / extension-host / language-server daemons
         if lowerCmd.contains("mcp-server") || lowerCmd.contains("mcp_server") ||
-            lowerCmd.contains("language-server") || lowerCmd.contains("analysis-server") ||
-            lowerCmd.contains("--lsp") || lowerCmd.contains("tooling-daemon") {
+            lowerCmd.contains("@modelcontextprotocol") || lowerCmd.contains("language-server") ||
+            lowerCmd.contains("analysis-server") || lowerCmd.contains("--lsp") ||
+            lowerCmd.contains("tooling-daemon") || lowerCmd.contains("extensionhost") ||
+            lowerCmd.contains("extension-host") || lowerCmd.contains("ptyhost") || lowerCmd.contains("pty-host") {
             return true
         }
         if lowerName == "dart" && (lowerCmd.isEmpty || lowerCmd.contains("mcp") || lowerCmd.contains("language-server") || lowerCmd.contains("devtools")) {
             return true
         }
-        // Persistent MCP / stdio server launchers spawned by agents (e.g. `uv`, `uvx`, `npx`)
-        if (lowerName == "uv" || lowerName == "uvx" || lowerName == "npx" || lowerName == "node" || lowerName == "python" || lowerName == "python3") &&
-            (lowerCmd.contains("mcp") || lowerCmd.contains("--stdio") || lowerCmd.contains("tool run") || lowerCmd.contains("language-server")) {
+        // A versioned interpreter can run an installed MCP entry point from a virtual environment.
+        if lowerName.hasPrefix("python"),
+           lowerName.range(of: #"^python(?:[0-9]+(?:\.[0-9]+)*)?$"#, options: .regularExpression) != nil,
+           lowerCmd.range(of: #"(?:^|[\s/])[a-z0-9_.-]+-mcp(?:[\s"']|$)"#, options: .regularExpression) != nil {
+            return true
+        }
+        // Persistent MCP / stdio server launchers spawned by agents
+        if (lowerName == "uv" || lowerName == "uvx" || lowerName == "npx" || lowerName == "node" ||
+            lowerName == "python" || lowerName == "python3" || lowerName == "bun" || lowerName == "deno") &&
+            (lowerCmd.contains("mcp") || lowerCmd.contains("--stdio") || lowerCmd.contains("tool run") ||
+             lowerCmd.contains("language-server") || lowerCmd.contains("@modelcontextprotocol")) {
             return true
         }
         if (lowerName == "uv" || lowerName == "uvx") && lowerCmd.isEmpty {
@@ -339,26 +409,66 @@ public final class ProcessMonitor: @unchecked Sendable {
         return false
     }
 
-    private func enrichProcessMetadata(_ proc: ObservedProcess) -> ObservedProcess {
-        let cwd = proc.workingDirectory ?? readWorkingDirectory(pid: proc.pid)
-        let cmd = proc.commandLine ?? readCommandLine(pid: proc.pid)
-        let isHelper = proc.isRuntimeHelper || Self.isRuntimeHelperProcess(
-            name: proc.name,
-            executablePath: proc.executablePath,
-            commandLine: cmd
+    private func measureProcess(_ process: RawProcessRecord) -> RawProcessRecord? {
+        var identity = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(process.pid, PROC_PIDTBSDINFO, 0, &identity, size) == size,
+              identity.pbi_start_tvsec == process.startTimeSeconds,
+              identity.pbi_start_tvusec == process.startTimeMicroseconds,
+              identity.pbi_uid == process.userID else { return nil }
+
+        let usage = readResourceUsage(pid: process.pid)
+        return RawProcessRecord(
+            pid: process.pid,
+            parentPID: process.parentPID,
+            name: process.name,
+            executablePath: process.executablePath,
+            commandLine: process.commandLine ?? readCommandLine(pid: process.pid),
+            workingDirectory: readWorkingDirectory(pid: process.pid),
+            cpuTimeNanoseconds: usage.cpuNanoseconds,
+            residentBytes: usage.memoryBytes,
+            startTimeSeconds: process.startTimeSeconds,
+            startTimeMicroseconds: process.startTimeMicroseconds,
+            userID: process.userID,
+            diskReadBytes: usage.diskReadBytes,
+            diskWrittenBytes: usage.diskWrittenBytes,
+            rssBytes: usage.rssBytes,
+            isMemoryAvailable: usage.isMemoryAvailable,
+            isDiskIOAvailable: usage.isDiskIOAvailable
         )
-        return ObservedProcess(
-            pid: proc.pid,
-            parentPID: proc.parentPID,
-            name: proc.name,
-            executablePath: proc.executablePath,
-            commandLine: cmd,
-            workingDirectory: cwd,
-            cpuPercent: proc.cpuPercent,
-            memoryBytes: proc.memoryBytes,
-            depth: proc.depth,
-            isRuntimeHelper: isHelper
-        )
+    }
+
+    private func readResourceUsage(pid: Int32) -> (
+        cpuNanoseconds: UInt64,
+        memoryBytes: UInt64,
+        rssBytes: UInt64,
+        diskReadBytes: UInt64,
+        diskWrittenBytes: UInt64,
+        isMemoryAvailable: Bool,
+        isDiskIOAvailable: Bool
+    ) {
+        var taskInfo = proc_taskinfo()
+        let taskSize = Int32(MemoryLayout<proc_taskinfo>.size)
+        let hasTaskInfo = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &taskInfo, taskSize) == taskSize
+        let rss = hasTaskInfo ? taskInfo.pti_resident_size : 0
+
+        var rusage = rusage_info_v4()
+        let rusageRC = withUnsafeMutablePointer(to: &rusage) { ptr in
+            proc_pid_rusage(pid, RUSAGE_INFO_V4, UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: rusage_info_t?.self))
+        }
+        if rusageRC == 0 {
+            let ticks = rusage.ri_user_time &+ rusage.ri_system_time
+            let cpuNs = UInt64(Double(ticks) * Self.machTimebaseScale)
+            let footprint = rusage.ri_phys_footprint > 0 ? rusage.ri_phys_footprint : rss
+            return (cpuNs, footprint, rss, rusage.ri_diskio_bytesread, rusage.ri_diskio_byteswritten, footprint > 0 || hasTaskInfo, true)
+        }
+
+        if hasTaskInfo {
+            let ticks = taskInfo.pti_total_user &+ taskInfo.pti_total_system
+            let cpuNs = UInt64(Double(ticks) * Self.machTimebaseScale)
+            return (cpuNs, rss, rss, 0, 0, true, false)
+        }
+        return (0, 0, 0, 0, 0, false, false)
     }
 
     private func readWorkingDirectory(pid: Int32) -> String? {
@@ -375,36 +485,45 @@ public final class ProcessMonitor: @unchecked Sendable {
         return path.isEmpty ? nil : path
     }
 
-    // MARK: - Darwin libproc Enumeration
+    // MARK: - Darwin sysctl + libproc Enumeration
 
     private func collectRawProcesses() -> [RawProcessRecord] {
-        var pidCount = proc_listallpids(nil, 0)
-        guard pidCount > 0 else { return [] }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var bufferSize: size_t = 0
+        guard sysctl(&mib, 4, nil, &bufferSize, nil, 0) == 0, bufferSize > 0 else {
+            return []
+        }
 
-        var pids = [pid_t](repeating: 0, count: Int(pidCount) + 64)
-        let bytesWritten = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
-        guard bytesWritten > 0 else { return [] }
-        pidCount = bytesWritten / Int32(MemoryLayout<pid_t>.size)
+        // Allocate headroom in case new processes spawn between sizing and reading.
+        let stride = MemoryLayout<kinfo_proc>.stride
+        let allocatedCount = (bufferSize / stride) + 64
+        var actualSize = allocatedCount * stride
+        var kprocs = [kinfo_proc](repeating: kinfo_proc(), count: allocatedCount)
+        guard sysctl(&mib, 4, &kprocs, &actualSize, nil, 0) == 0 else {
+            return []
+        }
+        let pidCount = actualSize / stride
 
         var records: [RawProcessRecord] = []
-        records.reserveCapacity(Int(pidCount))
+        records.reserveCapacity(pidCount)
 
-        for index in 0..<Int(pidCount) {
-            let pid = pids[index]
-            guard pid > 0 else { continue }
+        for index in 0..<pidCount {
+            let kp = kprocs[index]
+            let pid = kp.kp_proc.p_pid
+            guard pid > 1, pid != ownPID, kp.kp_eproc.e_ucred.cr_uid == geteuid() else { continue }
 
             var bsdInfo = proc_bsdinfo()
             let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
-            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, bsdSize) == bsdSize else {
-                continue
-            }
+            let hasBsd = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, bsdSize) == bsdSize
 
-            let commName = withUnsafePointer(to: bsdInfo.pbi_name) { ptr in
+            let commName: String = hasBsd ? withUnsafePointer(to: bsdInfo.pbi_name) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN) * 2) {
                     String(cString: $0)
                 }
-            }
-            let fallbackName = withUnsafePointer(to: bsdInfo.pbi_comm) { ptr in
+            } : ""
+
+            var kComm = kp.kp_proc.p_comm
+            let kCommName = withUnsafePointer(to: &kComm) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN)) {
                     String(cString: $0)
                 }
@@ -414,41 +533,40 @@ public final class ProcessMonitor: @unchecked Sendable {
             let resolvedName: String
             if !commName.isEmpty {
                 resolvedName = commName
-            } else if !fallbackName.isEmpty {
-                resolvedName = fallbackName
+            } else if !kCommName.isEmpty {
+                resolvedName = kCommName
             } else if let execPath {
                 resolvedName = URL(fileURLWithPath: execPath).lastPathComponent
             } else {
                 continue
             }
 
-            var taskInfo = proc_taskinfo()
-            let taskSize = Int32(MemoryLayout<proc_taskinfo>.size)
-            var cpuNs: UInt64 = 0
-            var rss: UInt64 = 0
-            if proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &taskInfo, taskSize) == taskSize {
-                cpuNs = taskInfo.pti_total_user + taskInfo.pti_total_system
-                rss = taskInfo.pti_resident_size
-            }
+            let parentPID = hasBsd ? Int32(bsdInfo.pbi_ppid) : Int32(kp.kp_eproc.e_ppid)
+            let userID = hasBsd ? bsdInfo.pbi_uid : kp.kp_eproc.e_ucred.cr_uid
+            let startSec = hasBsd ? UInt64(bsdInfo.pbi_start_tvsec) : UInt64(kp.kp_proc.p_starttime.tv_sec)
+            let startUsec = hasBsd ? UInt64(bsdInfo.pbi_start_tvusec) : UInt64(kp.kp_proc.p_starttime.tv_usec)
 
             // Only invoke sysctl KERN_PROCARGS2 when the process name/path might belong to an agent
             let lowerName = resolvedName.lowercased()
             let lowerPath = (execPath ?? "").lowercased()
             let needsCmdLine = lowerName.contains("claude") || lowerName.contains("codex") ||
+                lowerName.contains("chatgpt") || lowerName.contains("skycomputeruse") ||
                 lowerName.contains("antigravity") || lowerName.contains("language_server") ||
                 lowerName == "node" || lowerName.hasPrefix("python") || lowerName == "electron" ||
-                lowerPath.contains("antigravity") || lowerPath.contains("codex") || lowerPath.contains("claude")
+                lowerPath.contains("antigravity") || lowerPath.contains("codex") ||
+                lowerPath.contains("chatgpt") || lowerPath.contains("claude")
             let cmdLine = needsCmdLine ? readCommandLine(pid: pid) : nil
             records.append(
                 RawProcessRecord(
                     pid: pid,
-                    parentPID: Int32(bsdInfo.pbi_ppid),
+                    parentPID: parentPID,
                     name: resolvedName,
                     executablePath: execPath,
                     commandLine: cmdLine,
                     workingDirectory: nil,
-                    cpuTimeNanoseconds: cpuNs,
-                    residentBytes: rss
+                    startTimeSeconds: startSec,
+                    startTimeMicroseconds: startUsec,
+                    userID: userID
                 )
             )
         }
@@ -475,7 +593,7 @@ public final class ProcessMonitor: @unchecked Sendable {
             return nil
         }
 
-        let argc = buffer.withUnsafeBytes { $0.load(as: Int32.self) }
+        let argc = buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
         guard argc > 0 else { return nil }
 
         var cursor = MemoryLayout<Int32>.size
@@ -484,27 +602,33 @@ public final class ProcessMonitor: @unchecked Sendable {
         while cursor < size && buffer[cursor] == 0 { cursor += 1 }
 
         var args: [String] = []
-        args.reserveCapacity(min(Int(argc), 8))
-        while cursor < size && args.count < Int(argc) && args.count < 8 {
+        while cursor < size && args.count < Int(argc) {
             let start = cursor
             while cursor < size && buffer[cursor] != 0 { cursor += 1 }
-            if cursor > start, let arg = String(bytes: buffer[start..<cursor], encoding: .utf8) {
-                args.append(arg)
-            }
+            args.append(String(decoding: buffer[start..<cursor], as: UTF8.self))
             cursor += 1
         }
         guard !args.isEmpty else { return nil }
-        return SecretRedactor.redact(args.joined(separator: " "), maxLength: 140)
+        // Classify from the redacted arguments before shortening the UI preview.
+        return SecretRedactor.redact(args.joined(separator: " "), maxLength: Int.max)
     }
 
     // MARK: - Adaptive libproc Socket Inspection
 
-    private func collectNetworkConnections(for targets: [(pid: Int32, name: String)]) -> [ObservedNetworkConnection] {
-        var results: [ObservedNetworkConnection] = []
+    private func collectNetworkConnections(
+        for targets: [ObservedProcess],
+        now: Date = Date()
+    ) -> [ObservedNetworkConnection] {
+        var rows: [(item: ObservedNetworkConnection, localPort: UInt16, localAddress: String)] = []
         var seenKeys: Set<String> = []
 
         for target in targets {
             let pid = target.pid
+            var bsd = proc_bsdinfo()
+            let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize,
+                  bsd.pbi_start_tvsec == target.startTimeSeconds,
+                  bsd.pbi_start_tvusec == target.startTimeMicroseconds else { continue }
             let bufferSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
             guard bufferSize > 0 else { continue }
 
@@ -550,39 +674,62 @@ public final class ProcessMonitor: @unchecked Sendable {
 
                 let address: String
                 let port: UInt16
+                let direction: ConnectionDirection
                 if remotePort > 0 {
                     address = formatAddress(ini: ini, family: family, remote: true)
                     port = remotePort
-                } else if stateName == "LISTEN" && localPort > 0 {
+                    direction = .outbound
+                } else if (stateName == "LISTEN" || protoName == "UDP") && localPort > 0 {
                     address = formatAddress(ini: ini, family: family, remote: false)
                     port = localPort
+                    direction = .inboundListening
                 } else {
                     continue
                 }
 
                 guard !address.isEmpty else { continue }
-                let dedupKey = "\(pid)-\(protoName)-\(address):\(port)-\(stateName)"
+                let localAddress = formatAddress(ini: ini, family: family, remote: false)
+                let dedupKey = "\(pid)|\(target.startTimeSeconds).\(target.startTimeMicroseconds)|\(protoName)|\(fdInfo.proc_fd)|\(localAddress)|\(localPort)|\(address)|\(port)"
                 guard !seenKeys.contains(dedupKey) else { continue }
                 seenKeys.insert(dedupKey)
 
-                results.append(
+                rows.append((
                     ObservedNetworkConnection(
                         pid: pid,
                         processName: target.name,
+                        executablePath: target.executablePath,
                         protocolName: protoName,
                         remoteAddress: address,
                         remotePort: port,
-                        state: stateName
-                    )
-                )
-
-                if results.count >= 24 {
-                    return results
-                }
+                        state: stateName,
+                        destinationClass: SocketClassifier.classifyIP(address),
+                        direction: direction,
+                        firstObservedAt: now,
+                        lastObservedAt: now,
+                        isActive: true,
+                        observationKey: dedupKey
+                    ),
+                    localPort,
+                    localAddress
+                ))
             }
         }
 
-        return results
+        let listeners = Dictionary(grouping: rows.filter { $0.item.state == "LISTEN" }, by: \.localPort)
+        return rows.map { row in
+            let item = row.item
+            guard item.protocolName == "TCP", item.direction == .outbound,
+                  listeners[row.localPort]?.contains(where: {
+                      $0.localAddress == row.localAddress || $0.localAddress == "::" || $0.localAddress == "0.0.0.0"
+                  }) == true else { return item }
+            return ObservedNetworkConnection(
+                pid: item.pid, processName: item.processName, executablePath: item.executablePath,
+                protocolName: item.protocolName, remoteAddress: item.remoteAddress, remotePort: item.remotePort,
+                state: item.state, destinationClass: item.destinationClass, direction: .unknown,
+                firstObservedAt: item.firstObservedAt, lastObservedAt: item.lastObservedAt,
+                observationKey: item.observationKey
+            )
+        }
     }
 
     private func formatAddress(ini: in_sockinfo, family: Int32, remote: Bool) -> String {

@@ -10,13 +10,12 @@ public struct CodexAdapter: AgentAdapter {
         hookEventHint: String?,
         receivedAt: Date = Date()
     ) -> HookEnvelope? {
-        let hookEvent = AdapterHelpers.stringValue(json, keys: ["hook_event_name", "hookEventName", "event"])
-            ?? hookEventHint
+        let hookEvent = hookEventHint ?? AdapterHelpers.stringValue(json, keys: ["hook_event_name", "hookEventName", "event"])
             ?? ""
         let sessionID = AdapterHelpers.stringValue(json, keys: ["session_id", "sessionId", "thread_id"]) ?? "codex-default"
         let cwd = AdapterHelpers.stringValue(json, keys: ["cwd", "working_directory"])
         let callID = AdapterHelpers.stringValue(json, keys: ["tool_use_id", "call_id", "tool_call_id"])
-        let pid = AdapterHelpers.intValue(json, keys: ["pid"]).map { Int32($0) }
+        let pid = AdapterHelpers.intValue(json, keys: ["pid"]).flatMap { Int32(exactly: $0) }
 
         let phase = mapPhase(hookEvent)
         guard phase != .unknown else { return nil }
@@ -36,7 +35,7 @@ public struct CodexAdapter: AgentAdapter {
         }
 
         let toolName = AdapterHelpers.stringValue(json, keys: ["tool_name", "toolName", "tool"]) ?? "UnknownTool"
-        let input = AdapterHelpers.dictValue(json, keys: ["tool_input", "toolInput", "arguments", "input"])
+        let input = AdapterHelpers.hookToolInput(json, agent: agent, toolName: toolName)
         let summaryInfo = ActivitySummaryBuilder.build(
             toolName: toolName,
             input: input,
@@ -73,13 +72,21 @@ public struct CodexAdapter: AgentAdapter {
             isInterrupt: isInterrupt,
             source: .harnessHook,
             sourceDetail: summaryInfo.sourceDetail,
-            processID: pid
+            processID: pid,
+            fileOperations: summaryInfo.fileOperations.isEmpty ? nil : summaryInfo.fileOperations,
+            formattedCommand: summaryInfo.formattedCommand,
+            reportedHostname: summaryInfo.reportedHostname
         )
     }
 
     public struct SessionLogContext: Sendable {
         public var sessionID: String
         public var cwd: String?
+        var modelProvider: String?
+        var isAuxiliary = false
+        var turnID: String?
+        var turnModel: ReportedModel?
+        var codeModeWrappers: Set<String> = []
         public var lastToolsByCallID: [String: String] = [:]
         public var lastSummaryByCallID: [String: ActivitySummary] = [:]
 
@@ -113,7 +120,8 @@ public struct CodexAdapter: AgentAdapter {
     /// across Codex CLI and Codex Desktop schemas, maintaining per-file session metadata.
     public func parseSessionLogLineWithOutcome(
         _ line: String,
-        context: inout SessionLogContext
+        context: inout SessionLogContext,
+        codeModeOperationsSince: Date? = nil
     ) -> SessionLogParseOutcome {
         guard let data = line.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -127,6 +135,8 @@ public struct CodexAdapter: AgentAdapter {
 
         if entryType == "session_meta" {
             let payload = AdapterHelpers.dictValue(json, keys: ["payload"])
+            context.modelProvider = AdapterHelpers.stringValue(payload, keys: ["model_provider"])
+            context.isAuxiliary = AdapterHelpers.dictValue(payload, keys: ["source"])["subagent"] != nil
             if let metaID = AdapterHelpers.stringValue(payload, keys: ["id", "session_id", "thread_id"]) {
                 context.sessionID = metaID
             }
@@ -148,18 +158,73 @@ public struct CodexAdapter: AgentAdapter {
         }
 
         if entryType == "turn_context" {
-            if let nextCWD = AdapterHelpers.stringValue(AdapterHelpers.dictValue(json, keys: ["payload"]), keys: ["cwd"]) {
+            let payload = AdapterHelpers.dictValue(json, keys: ["payload"])
+            if let nextCWD = AdapterHelpers.stringValue(payload, keys: ["cwd"]) {
                 context.cwd = nextCWD
-                return .metadataUpdated
             }
-            return .ignored
+            context.turnID = AdapterHelpers.stringValue(payload, keys: ["turn_id"])
+            context.turnModel = ReportedModel(
+                AdapterHelpers.stringValue(payload, keys: ["model"]),
+                provider: AdapterHelpers.stringValue(payload, keys: ["model_provider"]) ?? context.modelProvider,
+                effort: AdapterHelpers.stringValue(payload, keys: ["effort", "reasoning_effort"]),
+                isAuxiliary: context.isAuxiliary
+            )
+            guard let model = context.turnModel else { return .metadataUpdated }
+            return .envelope(HookEnvelope(
+                receivedAt: timestamp, agent: .codex, hookEvent: entryType, phase: .modelUpdate,
+                sessionID: sessionID, model: model, turnID: context.turnID,
+                workingDirectory: context.cwd, source: .sessionLog
+            ))
         }
 
         if entryType == "event_msg" {
             let payload = AdapterHelpers.dictValue(json, keys: ["payload"])
             let msgType = (AdapterHelpers.stringValue(payload, keys: ["type"]) ?? "").lowercased()
             switch msgType {
+            case "item_completed":
+                let item = AdapterHelpers.dictValue(payload, keys: ["item"])
+                guard let callID = AdapterHelpers.stringValue(item, keys: ["id"]), !callID.isEmpty else { return .ignored }
+                let turnID = AdapterHelpers.stringValue(payload, keys: ["turn_id"])
+                let codeModeOperation = callID.hasPrefix("exec-") && turnID != nil &&
+                    (codeModeOperationsSince.map { timestamp >= $0 } ?? true)
+                if AdapterHelpers.stringValue(item, keys: ["type"])?.lowercased() != "filechange" {
+                    guard codeModeOperation, let event = reportedCodeModeOperation(
+                        item, callID: callID, turnID: turnID, sessionID: sessionID, cwd: cwd, timestamp: timestamp
+                    ) else { return .ignored }
+                    return .envelope(event)
+                }
+                guard AdapterHelpers.stringValue(item, keys: ["status"])?.lowercased() == "completed",
+                      let changes = item["changes"] as? [String: Any] else { return .ignored }
+
+                var files: [FileOperationRecord] = []
+                for path in changes.keys.sorted().prefix(256) where !path.isEmpty {
+                    guard let change = changes[path] as? [String: Any] else { continue }
+                    let movePath = AdapterHelpers.stringValue(change, keys: ["move_path", "movePath"])
+                    let operation: FileOperationKind
+                    switch AdapterHelpers.stringValue(change, keys: ["type"])?.lowercased() {
+                    case "add": operation = .create
+                    case "delete": operation = .delete
+                    case "update": operation = movePath == nil ? .edit : .rename
+                    default: continue
+                    }
+                    files.append(ActivitySummaryBuilder.makeFileRecord(rawPath: path, operation: operation, workingDirectory: cwd))
+                    if operation == .rename, let movePath, movePath != path {
+                        files.append(ActivitySummaryBuilder.makeFileRecord(rawPath: movePath, operation: .rename, workingDirectory: cwd))
+                    }
+                }
+                guard !files.isEmpty else { return .ignored }
+                let summary = files.count == 1 ? files[0].path : "\(files.count) affected paths"
+                return .envelope(HookEnvelope(
+                    receivedAt: timestamp, agent: .codex, hookEvent: msgType,
+                    phase: codeModeOperation ? .toolComplete : .toolFileDetails,
+                    sessionID: sessionID, toolCallID: callID, toolName: "apply_patch", category: .file,
+                    completedTitle: "Modified files", summary: summary,
+                    model: codeModeOperation && turnID == context.turnID ? context.turnModel : nil, turnID: turnID,
+                    workingDirectory: cwd, source: .sessionLog,
+                    sourceDetail: "Codex file change", fileOperations: files
+                ))
             case "task_started", "turn_started":
+                let turnID = AdapterHelpers.stringValue(payload, keys: ["turn_id"])
                 return .envelope(
                     HookEnvelope(
                         receivedAt: timestamp,
@@ -172,12 +237,15 @@ public struct CodexAdapter: AgentAdapter {
                         activeTitle: "Generating response",
                         completedTitle: "Agent interaction",
                         summary: "Chat turn",
+                        model: turnID != nil && turnID == context.turnID ? context.turnModel : nil,
+                        turnID: turnID,
                         workingDirectory: cwd,
                         source: .sessionLog,
                         sourceDetail: "Model turn (metadata only)"
                     )
                 )
             case "task_complete", "turn_complete":
+                let turnID = AdapterHelpers.stringValue(payload, keys: ["turn_id"])
                 return .envelope(
                     HookEnvelope(
                         receivedAt: timestamp,
@@ -190,6 +258,7 @@ public struct CodexAdapter: AgentAdapter {
                         activeTitle: "Generating response",
                         completedTitle: "Agent interaction",
                         summary: "Chat turn",
+                        turnID: turnID,
                         workingDirectory: cwd,
                         source: .sessionLog,
                         sourceDetail: "Model turn (metadata only)"
@@ -251,9 +320,24 @@ public struct CodexAdapter: AgentAdapter {
             if payloadType == "function_call" || payloadType == "custom_tool_call" {
                 let toolName = AdapterHelpers.stringValue(payload, keys: ["name", "tool_name"]) ?? "UnknownTool"
                 let callID = AdapterHelpers.stringValue(payload, keys: ["call_id", "id"])
-                let argsDict = decodeCodexArgs(from: payload, keys: ["arguments", "input"])
+                let metadata = AdapterHelpers.dictValue(payload, keys: ["internal_chat_message_metadata_passthrough"])
+                // Code Mode reports its child tools separately, so counting this wrapper would count them twice.
+                if payloadType == "custom_tool_call", toolName == "exec", let callID,
+                   AdapterHelpers.stringValue(payload, keys: ["id"])?.hasPrefix("ctc_") == true,
+                   AdapterHelpers.stringValue(metadata, keys: ["turn_id"]) != nil {
+                    if context.codeModeWrappers.count >= 512, let oldest = context.codeModeWrappers.first {
+                        context.codeModeWrappers.remove(oldest)
+                    }
+                    context.codeModeWrappers.insert(callID)
+                    return .ignored
+                }
+                let argsDict = Self.decodeCodexArgs(from: payload, keys: ["arguments", "input"], toolName: toolName)
                 let summaryInfo = ActivitySummaryBuilder.build(toolName: toolName, input: argsDict, workingDirectory: cwd)
                 if let callID {
+                    if context.lastToolsByCallID.count >= 512, let oldest = context.lastToolsByCallID.keys.first {
+                        context.lastToolsByCallID.removeValue(forKey: oldest)
+                        context.lastSummaryByCallID.removeValue(forKey: oldest)
+                    }
                     context.lastToolsByCallID[callID] = toolName
                     context.lastSummaryByCallID[callID] = summaryInfo
                 }
@@ -274,17 +358,21 @@ public struct CodexAdapter: AgentAdapter {
                         argumentsSummary: summaryInfo.argumentsSummary,
                         workingDirectory: cwd,
                         source: .sessionLog,
-                        sourceDetail: summaryInfo.sourceDetail
+                        sourceDetail: summaryInfo.sourceDetail,
+                        fileOperations: summaryInfo.fileOperations.isEmpty ? nil : summaryInfo.fileOperations,
+                        formattedCommand: summaryInfo.formattedCommand,
+                        reportedHostname: summaryInfo.reportedHostname
                     )
                 )
             }
 
             if payloadType == "function_call_output" || payloadType == "custom_tool_call_output" {
                 let callID = AdapterHelpers.stringValue(payload, keys: ["call_id", "id"])
-                let toolName = callID.flatMap { context.lastToolsByCallID[$0] } ?? "tool"
+                if let callID, context.codeModeWrappers.remove(callID) != nil { return .ignored }
+                let toolName = callID.flatMap { context.lastToolsByCallID.removeValue(forKey: $0) } ?? "tool"
                 let exitCode = extractExitCodeFromOutput(payload["output"])
                 let failed = (exitCode ?? 0) != 0
-                let summaryInfo = callID.flatMap { context.lastSummaryByCallID[$0] }
+                let summaryInfo = callID.flatMap { context.lastSummaryByCallID.removeValue(forKey: $0) }
                     ?? ActivitySummaryBuilder.build(toolName: toolName, input: [:], workingDirectory: cwd)
 
                 return .envelope(
@@ -305,7 +393,10 @@ public struct CodexAdapter: AgentAdapter {
                         exitCode: exitCode,
                         errorMessage: failed ? "Exited with code \(exitCode ?? 1)" : nil,
                         source: .sessionLog,
-                        sourceDetail: summaryInfo.sourceDetail
+                        sourceDetail: summaryInfo.sourceDetail,
+                        fileOperations: summaryInfo.fileOperations.isEmpty ? nil : summaryInfo.fileOperations,
+                        formattedCommand: summaryInfo.formattedCommand,
+                        reportedHostname: summaryInfo.reportedHostname
                     )
                 )
             }
@@ -342,7 +433,10 @@ public struct CodexAdapter: AgentAdapter {
                         argumentsSummary: summaryInfo.argumentsSummary,
                         workingDirectory: cwd,
                         source: .sessionLog,
-                        sourceDetail: summaryInfo.sourceDetail
+                        sourceDetail: summaryInfo.sourceDetail,
+                        fileOperations: summaryInfo.fileOperations.isEmpty ? nil : summaryInfo.fileOperations,
+                        formattedCommand: summaryInfo.formattedCommand,
+                        reportedHostname: summaryInfo.reportedHostname
                     )
                 )
             }
@@ -378,7 +472,7 @@ public struct CodexAdapter: AgentAdapter {
 
         if entryType == "codex.tool_call" || entryType == "codex.tool_result" {
             let toolName = AdapterHelpers.stringValue(json, keys: ["tool", "tool_name", "name"]) ?? "UnknownTool"
-            let args = AdapterHelpers.dictValue(json, keys: ["arguments", "tool_input", "input"])
+            let args = Self.decodeCodexArgs(from: json, keys: ["arguments", "tool_input", "input"], toolName: toolName)
             let summaryInfo = ActivitySummaryBuilder.build(toolName: toolName, input: args, workingDirectory: cwd)
             let callID = AdapterHelpers.stringValue(json, keys: ["call_id", "tool_use_id", "id"])
             let exitCode = AdapterHelpers.intValue(json, keys: ["exit_code", "exitCode"])
@@ -411,7 +505,10 @@ public struct CodexAdapter: AgentAdapter {
                     exitCode: exitCode,
                     errorMessage: errorMsg,
                     source: .sessionLog,
-                    sourceDetail: summaryInfo.sourceDetail
+                    sourceDetail: summaryInfo.sourceDetail,
+                    fileOperations: summaryInfo.fileOperations.isEmpty ? nil : summaryInfo.fileOperations,
+                    formattedCommand: summaryInfo.formattedCommand,
+                    reportedHostname: summaryInfo.reportedHostname
                 )
             )
         }
@@ -419,7 +516,62 @@ public struct CodexAdapter: AgentAdapter {
         return .ignored
     }
 
-    private func decodeCodexArgs(from payload: [String: Any], keys: [String]) -> [String: Any] {
+    private func reportedCodeModeOperation(
+        _ item: [String: Any], callID: String, turnID: String?, sessionID: String, cwd: String?, timestamp: Date
+    ) -> HookEnvelope? {
+        let workingDirectory = AdapterHelpers.stringValue(item, keys: ["cwd"]) ?? cwd
+        let toolName: String
+        let input: [String: Any]
+        switch AdapterHelpers.stringValue(item, keys: ["type"])?.lowercased() {
+        case "commandexecution":
+            toolName = "exec_command"
+            let args = item["command"] as? [String] ?? []
+            let isShellScript = args.count == 3 && ["sh", "bash", "zsh", "fish"].contains(URL(fileURLWithPath: args[0]).lastPathComponent)
+                && ["-c", "-lc"].contains(args[1])
+            let command = isShellScript ? args[2] : args.map { argument in
+                "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            }.joined(separator: " ")
+            input = ["cmd": command]
+        case "mcptoolcall":
+            guard let server = AdapterHelpers.stringValue(item, keys: ["server"]),
+                  let tool = AdapterHelpers.stringValue(item, keys: ["tool"]) else { return nil }
+            toolName = SecretRedactor.redact("mcp__\(server)__\(tool)", maxLength: 140)
+            input = [:]
+        case "extension" where AdapterHelpers.stringValue(item, keys: ["kind"]) == "web.search":
+            toolName = "web_search"
+            input = ["query": AdapterHelpers.stringValue(item, keys: ["query"]) ?? "Hosted web search"]
+        case "imageview":
+            toolName = "read_file"
+            input = ["path": AdapterHelpers.stringValue(item, keys: ["path"]) ?? "Image"]
+        default:
+            return nil
+        }
+        let summary = ActivitySummaryBuilder.build(toolName: toolName, input: input, workingDirectory: workingDirectory)
+        let status = AdapterHelpers.stringValue(item, keys: ["status"])?.lowercased()
+        let exitCode = AdapterHelpers.intValue(item, keys: ["exit_code"])
+        let cancelled = status == "cancelled" || status == "aborted"
+        let failed = cancelled || status == "failed" || (exitCode ?? 0) != 0
+        let duration = AdapterHelpers.dictValue(item, keys: ["duration"])
+        let seconds = AdapterHelpers.intValue(duration, keys: ["secs"])
+        let nanoseconds = AdapterHelpers.intValue(duration, keys: ["nanos"])
+        let elapsed = seconds.flatMap { seconds -> TimeInterval? in
+            guard seconds >= 0, let nanoseconds, (0..<1_000_000_000).contains(nanoseconds) else { return nil }
+            let duration = Double(seconds) + Double(nanoseconds) / 1_000_000_000
+            return duration < Double(Int.max) ? duration : nil
+        }
+        return HookEnvelope(
+            receivedAt: timestamp, agent: .codex, hookEvent: "item_completed", phase: failed ? .toolFail : .toolComplete,
+            sessionID: sessionID, toolCallID: callID, toolName: toolName, category: summary.category,
+            activeTitle: summary.activeTitle, completedTitle: summary.completedTitle, summary: summary.summary, turnID: turnID,
+            reportedDuration: elapsed, argumentsSummary: summary.argumentsSummary, workingDirectory: workingDirectory,
+            exitCode: exitCode, isInterrupt: cancelled,
+            source: .sessionLog, sourceDetail: summary.sourceDetail,
+            fileOperations: summary.fileOperations.isEmpty ? nil : summary.fileOperations, formattedCommand: summary.formattedCommand,
+            reportedHostname: summary.reportedHostname
+        )
+    }
+
+    static func decodeCodexArgs(from payload: [String: Any], keys: [String], toolName: String) -> [String: Any] {
         for key in keys {
             if let dict = payload[key] as? [String: Any] {
                 return dict
@@ -429,8 +581,7 @@ public struct CodexAdapter: AgentAdapter {
                    let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                     return parsed
                 }
-                if !rawStr.isEmpty {
-                    // For custom_tool_call like apply_patch where `input` is raw patch text
+                if toolName.lowercased() == "apply_patch", !rawStr.isEmpty {
                     return ["patch": rawStr]
                 }
             }

@@ -10,9 +10,9 @@ public struct AntigravityAdapter: AgentAdapter {
         hookEventHint: String?,
         receivedAt: Date = Date()
     ) -> HookEnvelope? {
-        let hookEvent = AdapterHelpers.stringValue(json, keys: [
+        let hookEvent = hookEventHint ?? AdapterHelpers.stringValue(json, keys: [
             "hook_event_name", "hookEventName", "event", "lifecycle_event"
-        ]) ?? hookEventHint ?? ""
+        ]) ?? ""
 
         let sessionID = AdapterHelpers.stringValue(json, keys: [
             "session_id", "sessionId", "conversation_id", "conversationId"
@@ -22,7 +22,7 @@ public struct AntigravityAdapter: AgentAdapter {
         let toolCall = AdapterHelpers.dictValue(json, keys: ["tool_call", "toolCall"])
         let callID = AdapterHelpers.stringValue(toolCall, keys: ["id", "tool_call_id", "tool_use_id"])
             ?? AdapterHelpers.stringValue(json, keys: ["tool_use_id", "tool_call_id", "call_id"])
-        let pid = AdapterHelpers.intValue(json, keys: ["pid"]).map { Int32($0) }
+        let pid = AdapterHelpers.intValue(json, keys: ["pid"]).flatMap { Int32(exactly: $0) }
 
         let phase = mapPhase(hookEvent)
         guard phase != .unknown else { return nil }
@@ -34,6 +34,8 @@ public struct AntigravityAdapter: AgentAdapter {
                 hookEvent: hookEvent,
                 phase: phase,
                 sessionID: sessionID,
+                model: phase == .sessionStart
+                    ? ReportedModel(AdapterHelpers.stringValue(json, keys: ["modelName", "model_name"])) : nil,
                 workingDirectory: cwd,
                 source: .harnessHook,
                 sourceDetail: "Session lifecycle",
@@ -56,6 +58,7 @@ public struct AntigravityAdapter: AgentAdapter {
                 activeTitle: "Generating response",
                 completedTitle: "Agent interaction",
                 summary: turnSummary,
+                model: ReportedModel(modelName),
                 argumentsSummary: modelName,
                 workingDirectory: cwd,
                 source: .harnessHook,
@@ -68,10 +71,7 @@ public struct AntigravityAdapter: AgentAdapter {
             ?? AdapterHelpers.stringValue(json, keys: ["tool_name", "toolName", "name"])
             ?? "UnknownTool"
 
-        let toolCallInput = AdapterHelpers.dictValue(toolCall, keys: ["args", "arguments", "input"])
-        let input = toolCallInput.isEmpty
-            ? AdapterHelpers.dictValue(json, keys: ["tool_input", "toolInput", "args", "arguments", "input"])
-            : toolCallInput
+        let input = AdapterHelpers.hookToolInput(json, agent: agent, toolName: toolName, toolCall: toolCall)
 
         let summaryInfo = ActivitySummaryBuilder.build(
             toolName: toolName,
@@ -109,7 +109,10 @@ public struct AntigravityAdapter: AgentAdapter {
             isInterrupt: isInterrupt,
             source: .harnessHook,
             sourceDetail: summaryInfo.sourceDetail,
-            processID: pid
+            processID: pid,
+            fileOperations: summaryInfo.fileOperations.isEmpty ? nil : summaryInfo.fileOperations,
+            formattedCommand: summaryInfo.formattedCommand,
+            reportedHostname: summaryInfo.reportedHostname
         )
     }
 

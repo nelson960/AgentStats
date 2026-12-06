@@ -77,6 +77,9 @@ final class IntegrationInstallerTests: XCTestCase {
         let stopGroup = try XCTUnwrap(agyGroup["Stop"] as? [[String: Any]])
         XCTAssertNotNil(stopGroup.first?["command"] as? String)
 
+        try installer.install(for: .antigravity)
+        XCTAssertEqual(try Data(contentsOf: agyConfigURL), agyData)
+
         try installer.uninstall(for: .antigravity)
         XCTAssertEqual(installer.status(for: .antigravity), .notInstalled)
     }

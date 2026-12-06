@@ -28,13 +28,19 @@ final class FileWatcherAndPreferencesTests: XCTestCase {
         let box = LineBox()
         let expectationFirst = expectation(description: "Receive first two lines")
         let expectationAppended = expectation(description: "Receive appended line")
+        let expectationReplaced = expectation(description: "Receive line from replaced file")
+        let expectationDirectoryReplaced = expectation(description: "Receive line from replaced parent directory")
 
         let tailer = JSONLTailer(fileURL: logURL, startFromBeginning: true) { lines in
             let count = box.append(lines)
             if count == 2 {
                 expectationFirst.fulfill()
-            } else if count >= 3 {
+            } else if lines.contains("{\"id\":3}") {
                 expectationAppended.fulfill()
+            } else if lines.contains("{\"id\":4}") {
+                expectationReplaced.fulfill()
+            } else if lines.contains("{\"id\":5}") {
+                expectationDirectoryReplaced.fulfill()
             }
         }
         tailer.start()
@@ -48,8 +54,17 @@ final class FileWatcherAndPreferencesTests: XCTestCase {
         try handle.close()
         wait(for: [expectationAppended], timeout: 3.0)
 
+        try "{\"id\":4}\n".write(to: logURL, atomically: true, encoding: .utf8)
+        wait(for: [expectationReplaced], timeout: 3.0)
+
+        let retiredDirectory = tmpDir.appendingPathExtension("retired")
+        defer { try? FileManager.default.removeItem(at: retiredDirectory) }
+        try FileManager.default.moveItem(at: tmpDir, to: retiredDirectory)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        try "{\"id\":5}\n".write(to: logURL, atomically: true, encoding: .utf8)
+        wait(for: [expectationDirectoryReplaced], timeout: 3.0)
         tailer.stop()
-        XCTAssertEqual(box.snapshot(), ["{\"id\":1}", "{\"id\":2}", "{\"id\":3}"])
+        XCTAssertEqual(box.snapshot(), ["{\"id\":1}", "{\"id\":2}", "{\"id\":3}", "{\"id\":4}", "{\"id\":5}"])
     }
 
     func testActivityPreferencesPersistInUserDefaults() {
@@ -98,8 +113,9 @@ final class FileWatcherAndPreferencesTests: XCTestCase {
             .appendingPathComponent(String(parts[2]), isDirectory: true)
         try FileManager.default.createDirectory(at: todayCodexDir, withIntermediateDirectories: true)
 
+        let nowISO = ISO8601DateFormatter().string(from: Date())
         let rolloutFile = todayCodexDir.appendingPathComponent("rollout-test.jsonl")
-        let rolloutLine = #"{"timestamp":"2026-12-02T12:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_1","arguments":"{\"cmd\":\"echo hi\"}"}}"#
+        let rolloutLine = #"{"timestamp":""# + nowISO + #"","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_1","arguments":"{\"cmd\":\"echo hi\"}"}}"#
         try (rolloutLine + "\n").write(to: rolloutFile, atomically: true, encoding: .utf8)
 
         let store = EventStore()

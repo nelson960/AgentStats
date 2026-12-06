@@ -5,16 +5,20 @@ struct EventDetailView: View {
     let event: ToolEvent
     @ObservedObject var preferences: ActivityPreferences
     let onCopy: (String) -> Void
+    var compact = false
 
     @State private var copied = false
+
+    private var operation: String { event.formattedCommand?.rawRedactedCommand ?? event.summary }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Divider().opacity(0.5)
 
-            if preferences.isVisible(.operation) && !event.summary.isEmpty {
+            if preferences.isVisible(.operation) && !operation.isEmpty,
+               !compact || event.formattedCommand != nil {
                 HStack(alignment: .top, spacing: 6) {
-                    Text(event.summary)
+                    Text(operation)
                         .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(.primary)
                         .textSelection(.enabled)
@@ -35,27 +39,28 @@ struct EventDetailView: View {
                 }
             }
 
-            if let args = event.argumentsSummary, !args.isEmpty, args != event.summary {
+            if let args = event.argumentsSummary, !args.isEmpty, args != operation && args != event.summary,
+               !compact || event.fileOperations?.isEmpty != false {
                 detailRow(label: "Details", value: args)
             }
 
-            if preferences.isVisible(.agentName) {
+            if !compact && preferences.isVisible(.agentName) {
                 detailRow(label: "Agent", value: event.agentName)
             }
 
-            if preferences.isVisible(.toolName) {
+            if !compact && preferences.isVisible(.toolName) {
                 detailRow(label: "Tool", value: "\(event.toolName) (\(event.category.displayName))")
             }
 
-            if preferences.isVisible(.status) {
-                detailRow(label: "Status", value: event.status.displayName)
+            if !compact && preferences.isVisible(.status) {
+                detailRow(label: "Status", value: event.securityBlocked ? "Blocked" : event.status.displayName)
             }
 
             if preferences.isVisible(.workingDirectory), let cwd = event.shortenedWorkingDirectory {
                 detailRow(label: "Directory", value: cwd)
             }
 
-            if preferences.isVisible(.duration), let duration = event.duration {
+            if !compact && preferences.isVisible(.duration), let duration = event.duration {
                 detailRow(label: "Duration", value: FormatHelpers.durationPrecise(duration))
             }
 
@@ -75,7 +80,7 @@ struct EventDetailView: View {
                 detailRow(label: "Source", value: event.provenanceDescription)
             }
 
-            if preferences.isVisible(.sessionID) {
+            if !compact && preferences.isVisible(.sessionID) {
                 detailRow(label: "Session", value: event.sessionID)
             }
 
@@ -85,22 +90,12 @@ struct EventDetailView: View {
     }
 
     private func detailRow(label: String, value: String, valueColor: Color = .primary) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Text(label)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .frame(width: 66, alignment: .leading)
-            Text(value)
-                .font(.caption2)
-                .foregroundStyle(valueColor)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
+        InspectorField(label, value, compact: true, valueColor: valueColor)
     }
 
     private var copyPayload: String {
         var lines: [String] = []
-        lines.append("\(event.displayTitle): \(event.summary)")
+        lines.append("\(event.displayTitle): \(operation)")
         lines.append("Agent: \(event.agentName) · Tool: \(event.toolName)")
         if let cwd = event.shortenedWorkingDirectory {
             lines.append("Directory: \(cwd)")
@@ -115,5 +110,44 @@ struct EventDetailView: View {
             lines.append("Error: \(err)")
         }
         return lines.joined(separator: "\n")
+    }
+}
+
+struct ActivityOperationDetails: View {
+    let item: ActivityHistoryItem
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            InspectorField("Tool", item.toolName)
+            InspectorField("Source", item.recordKind == .userControl ? "AgentStats action" : item.source.displayLabel)
+            if let model = item.model {
+                InspectorField("Model", model.name)
+                if let provider = model.provider { InspectorField("Provider", provider) }
+                if let effort = model.effort { InspectorField("Reasoning effort", effort) }
+            }
+            if let duration = item.duration {
+                InspectorField("Duration", FormatHelpers.durationPrecise(duration))
+            }
+            if let executable = item.executable { InspectorField("Executable", executable) }
+            if let domain = item.domain { InspectorField("Domain", domain) }
+            if let endpoint = item.endpoint {
+                InspectorField("Endpoint", "\(endpoint) (\(item.destinationClass?.displayName ?? "Unknown"))")
+            }
+            if let error = item.errorMessage, !error.isEmpty { InspectorField("Error", error) }
+
+            if !item.fileOperations.isEmpty {
+                Text("Affected Files").font(.subheadline.weight(.semibold))
+                ForEach(item.fileOperations) { operation in
+                    InspectorField(operation.operation.displayVerb, operation.path)
+                }
+            }
+
+            if let details = item.argumentsSummary, !details.isEmpty {
+                Text("Sanitized Request").font(.subheadline.weight(.semibold))
+                InspectorCode(value: details)
+            } else if !item.summary.isEmpty, item.summary != item.title {
+                InspectorCode(value: item.summary)
+            }
+        }
     }
 }

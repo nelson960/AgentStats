@@ -6,34 +6,40 @@ public struct DiscoveredIntegration: Identifiable, Equatable, Sendable {
     public let isInstalledOnSystem: Bool
     public let hookStatus: IntegrationInstallStatus
     public let configPath: String
+    public let hookConfigurationModifiedAt: Date?
 
     public init(
         agent: AgentKind,
         isInstalledOnSystem: Bool,
         hookStatus: IntegrationInstallStatus,
-        configPath: String
+        configPath: String,
+        hookConfigurationModifiedAt: Date? = nil
     ) {
         self.agent = agent
         self.isInstalledOnSystem = isInstalledOnSystem
         self.hookStatus = hookStatus
         self.configPath = configPath
+        self.hookConfigurationModifiedAt = hookConfigurationModifiedAt
     }
 }
 
 public enum AgentDiscovery {
     public static func discoverIntegrations(
-        installer: IntegrationInstaller = IntegrationInstaller()
+        installer: IntegrationInstaller = IntegrationInstaller(),
+        policy: GuardPolicySnapshot? = nil
     ) -> [DiscoveredIntegration] {
-        let supported: [AgentKind] = [.claudeCode, .codex, .antigravity]
-        return supported.map { agent in
+        lazy var bundleIssue = installer.bundledForwarderIssue()
+        return HookLifecycleCoordinator.supportedAgents.map { agent in
             let configPath = installer.configURL(for: agent)?.path ?? ""
             let dirExists = installer.agentDirectoryExists(for: agent)
-            let hookStatus = installer.status(for: agent)
+            let gating = policy.map { $0.mode == .protect || $0.isNewToolsBlocked(for: agent) } ?? false
+            let hookStatus = installer.status(for: agent, requiresPreToolHook: gating, checkBundle: { bundleIssue })
             return DiscoveredIntegration(
                 agent: agent,
                 isInstalledOnSystem: dirExists || hookStatus.isInstalled,
                 hookStatus: hookStatus,
-                configPath: configPath
+                configPath: configPath,
+                hookConfigurationModifiedAt: hookStatus.isInstalled ? installer.configurationModifiedAt(for: agent) : nil
             )
         }
     }
@@ -44,35 +50,35 @@ public enum AgentDiscovery {
         snapshot: EventStoreSnapshot,
         processSnapshots: [AgentKind: AgentProcessSnapshot],
         integrationStatuses: [AgentKind: IntegrationInstallStatus] = [:],
+        hookConfigurationDates: [AgentKind: Date] = [:],
         now: Date = Date()
     ) -> [AgentCardState] {
         let agents: [AgentKind] = [.claudeCode, .codex, .antigravity, .other]
         var cards: [AgentCardState] = []
 
         for agent in agents {
-            let inFlight = snapshot.activeCalls.filter { $0.agent == agent }
+            let inFlight = snapshot.activeCalls
+                .filter { $0.agent == agent }
+                .sorted { $0.timestamp > $1.timestamp }
             let proc = processSnapshots[agent]
             let lastCompleted = snapshot.lastCompletedByAgent[agent]
             let lastActivity = snapshot.lastActivityAtByAgent[agent]
-            let lastSource = snapshot.lastEventSourceByAgent[agent]
             let sessionCount = snapshot.activeSessionIDsByAgent[agent]?.count ?? 0
             let hasActiveSession = sessionCount > 0
             let recentWindowActive = lastActivity.map { now.timeIntervalSince($0) < 300 } ?? false
 
             let generatingStartedAt = snapshot.activeInvocationsByAgent[agent]
-            let generatingModel = snapshot.generatingModelByAgent[agent]
             let waiting = snapshot.waitingForPermissionByAgent[agent]
             let hookStatus = integrationStatuses[agent] ?? .notInstalled
-            let hasWorkChildren = !(proc?.workChildProcesses.isEmpty ?? true)
+            let hasWorkChildren = proc?.hasActiveWorkload ?? false
             let isRunningProc = proc?.isRunning ?? false
 
             let health = buildHealthSummary(
                 agent: agent,
+                snapshot: snapshot,
                 hookStatus: hookStatus,
                 isProcessRunning: isRunningProc,
-                activeSessionCount: sessionCount,
-                lastEventAt: lastActivity,
-                lastEventSource: lastSource
+                hookConfigurationModifiedAt: hookConfigurationDates[agent]
             )
 
             let shouldInclude = !inFlight.isEmpty
@@ -96,13 +102,8 @@ public enum AgentDiscovery {
                 status = .backgroundActivity
             } else if case .needsRepair = hookStatus {
                 status = .disconnected
-            } else if isRunningProc && !hookStatus.isInstalled && (lastActivity == nil || agent == .codex) {
-                // Never infer idle solely from missing telemetry!
+            } else if health.badge == .partialCoverage {
                 status = .monitoringIncomplete
-            } else if isRunningProc || hasActiveSession || recentWindowActive {
-                status = .idle
-            } else if hookStatus == .notInstalled && lastCompleted != nil {
-                status = .disconnected
             } else {
                 status = .idle
             }
@@ -113,8 +114,10 @@ public enum AgentDiscovery {
                     status: status,
                     activeSessionCount: max(sessionCount, (isRunningProc && !inFlight.isEmpty) ? 1 : sessionCount),
                     inFlightTools: inFlight,
+                    pendingTurnCount: snapshot.pendingTurnCountsByAgent[agent] ?? 0,
                     generatingStartedAt: generatingStartedAt,
-                    generatingModel: generatingModel,
+                    activeModels: snapshot.activeModelsByAgent[agent] ?? [],
+                    latestModel: snapshot.latestModelsByAgent[agent],
                     waitingReason: waiting?.reason,
                     waitingSince: waiting?.since,
                     lastCompletedTool: lastCompleted,
@@ -139,38 +142,37 @@ public enum AgentDiscovery {
     public static func buildHealthSummaries(
         snapshot: EventStoreSnapshot,
         processSnapshots: [AgentKind: AgentProcessSnapshot],
-        integrationStatuses: [AgentKind: IntegrationInstallStatus]
+        integrationStatuses: [AgentKind: IntegrationInstallStatus],
+        hookConfigurationDates: [AgentKind: Date] = [:]
     ) -> [AgentHealthSummary] {
         [AgentKind.antigravity, .codex, .claudeCode].map { agent in
             buildHealthSummary(
                 agent: agent,
+                snapshot: snapshot,
                 hookStatus: integrationStatuses[agent] ?? .notInstalled,
                 isProcessRunning: processSnapshots[agent]?.isRunning ?? false,
-                activeSessionCount: snapshot.activeSessionIDsByAgent[agent]?.count ?? 0,
-                lastEventAt: snapshot.lastActivityAtByAgent[agent],
-                lastEventSource: snapshot.lastEventSourceByAgent[agent]
+                hookConfigurationModifiedAt: hookConfigurationDates[agent]
             )
         }
     }
 
     private static func buildHealthSummary(
         agent: AgentKind,
+        snapshot: EventStoreSnapshot,
         hookStatus: IntegrationInstallStatus,
         isProcessRunning: Bool,
-        activeSessionCount: Int,
-        lastEventAt: Date?,
-        lastEventSource: EventSource?
+        hookConfigurationModifiedAt: Date?
     ) -> AgentHealthSummary {
+        let lastHook = snapshot.lastHookEventAtByAgent[agent].flatMap {
+            hookStatus.isInstalled && $0 >= (hookConfigurationModifiedAt ?? .distantPast) ? $0 : nil
+        }
+        let lastEventSource = snapshot.lastEventSourceByAgent[agent]
         let badge: IntegrationHealthBadge
         switch hookStatus {
         case .needsRepair:
             badge = .disconnected
         case .installed:
-            if isProcessRunning || lastEventAt != nil || activeSessionCount > 0 {
-                badge = .hooksConnected
-            } else {
-                badge = .ready
-            }
+            badge = lastHook == nil ? .hooksInstalled : .hooksConnected
         case .notInstalled:
             if isProcessRunning || lastEventSource == .sessionLog {
                 badge = .partialCoverage
@@ -184,9 +186,10 @@ public enum AgentDiscovery {
             badge: badge,
             hookStatus: hookStatus,
             isProcessRunning: isProcessRunning,
-            activeSessionCount: activeSessionCount,
-            lastEventAt: lastEventAt,
-            lastEventSource: lastEventSource
+            activeSessionCount: snapshot.activeSessionIDsByAgent[agent]?.count ?? 0,
+            lastEventAt: snapshot.lastActivityAtByAgent[agent],
+            lastEventSource: lastEventSource,
+            lastHookEventAt: lastHook
         )
     }
 

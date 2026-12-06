@@ -10,6 +10,10 @@ struct CurrentActivityView: View {
     @ObservedObject var preferences: ActivityPreferences
     let onToggleInspector: (AgentKind) -> Void
     let onOpenSettings: () -> Void
+    let onOpenActivity: (ToolEvent) -> Void
+    let onCopy: (String) -> Void
+    var onStopProcess: ((AgentKind, ObservedProcess) -> Void)?
+    var onStopWorkers: ((AgentKind) -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -18,7 +22,7 @@ struct CurrentActivityView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(workingCount > 0 ? "\(workingCount) \(workingCount == 1 ? "agent" : "agents") working" : "\(cards.count) detected")
+                Text(workingCount > 0 ? "\(workingCount) \(workingCount == 1 ? "agent" : "agents") active" : "\(cards.count) detected")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(workingCount > 0 ? Color.green : .secondary)
             }
@@ -46,7 +50,11 @@ struct CurrentActivityView: View {
                         isExpanded: expandedAgent == card.agent,
                         now: now,
                         preferences: preferences,
-                        onToggleExpand: { onToggleInspector(card.agent) }
+                        onToggleExpand: { onToggleInspector(card.agent) },
+                        onStopProcess: { proc in onStopProcess?(card.agent, proc) },
+                        onStopWorkers: { onStopWorkers?(card.agent) },
+                        onOpenActivity: onOpenActivity,
+                        onCopy: onCopy
                     )
                 }
             }
@@ -61,6 +69,10 @@ private struct AgentActivityCard: View {
     let now: Date
     @ObservedObject var preferences: ActivityPreferences
     let onToggleExpand: () -> Void
+    var onStopProcess: ((ObservedProcess) -> Void)?
+    var onStopWorkers: (() -> Void)?
+    let onOpenActivity: (ToolEvent) -> Void
+    let onCopy: (String) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -75,7 +87,11 @@ private struct AgentActivityCard: View {
                     card: card,
                     recentEvents: recentEvents,
                     now: now,
-                    preferences: preferences
+                    preferences: preferences,
+                    onStopProcess: onStopProcess,
+                    onStopAgent: onStopWorkers,
+                    onOpenActivity: onOpenActivity,
+                    onCopy: onCopy
                 )
             }
         }
@@ -101,183 +117,311 @@ private struct AgentActivityCard: View {
         case .executingTools:
             executingContent
         case .waitingForPermission:
-            compactStatusContent(
+            statusCardContent(
                 dotColor: .orange,
-                statusText: "Waiting for permission",
-                subtitle: card.waitingReason ?? "Harness requested user approval",
+                statusText: "Waiting",
+                subtitle: card.waitingReason ?? "Requested permission",
                 trailingText: card.waitingSince.map { FormatHelpers.durationSeconds(max(0, Int(now.timeIntervalSince($0)))) }
             )
         case .generating:
-            compactStatusContent(
+            statusCardContent(
                 dotColor: .blue,
                 statusText: "Generating",
-                subtitle: (card.generatingModel.flatMap { $0 == "auto" ? nil : $0 }) ?? "Active model turn",
+                subtitle: activeModelLabel ?? "Active model turn",
                 trailingText: card.generatingStartedAt.map { FormatHelpers.durationSeconds(max(0, Int(now.timeIntervalSince($0)))) }
             )
         case .backgroundActivity:
-            compactStatusContent(
+            statusCardContent(
                 dotColor: .purple,
-                statusText: "Background activity",
+                statusText: "Background",
                 subtitle: backgroundSubtitle,
                 trailingText: card.lastActivityAt.map { FormatHelpers.relativeTime(from: $0, to: now) }
             )
         case .monitoringIncomplete:
-            compactSingleLineRow(
-                dotColor: .orange,
-                label: "Monitoring incomplete",
-                trailing: "Partial coverage"
+            inactiveCardContent(
+                dotColor: .secondary,
+                statusBadge: "Partial",
+                detailText: latestModelLabel.map { "Hooks off · \($0)" } ??
+                    (card.agent == .codex ? "Hooks off · Session logs and macOS" : "Hooks off · macOS observation"),
+                trailingTime: nil
             )
         case .disconnected:
-            compactSingleLineRow(
-                dotColor: .red,
-                label: "Disconnected",
-                trailing: "Needs repair"
+            inactiveCardContent(
+                dotColor: .orange,
+                statusBadge: "Repair hooks",
+                detailText: nil,
+                trailingTime: nil
             )
         case .idle:
-            compactSingleLineRow(
-                dotColor: .secondary.opacity(0.6),
-                label: idleSummaryText,
-                trailing: card.lastActivityAt.map { FormatHelpers.relativeTime(from: $0, to: now) } ?? ""
+            inactiveCardContent(
+                dotColor: .secondary.opacity(0.65),
+                statusBadge: "Idle",
+                detailText: latestModelLabel ?? card.lastCompletedTool?.completedTitle,
+                trailingTime: card.lastActivityAt.map { FormatHelpers.relativeTime(from: $0, to: now) }
             )
         }
+    }
+
+    private var activeModelLabel: String? {
+        let active = card.activeModels
+        let modelCount = Set(active.map { $0.model.name }).count
+        if modelCount > 1 { return "\(modelCount) models active" }
+        guard let session = active.first else { return nil }
+        if session.model.isAuxiliary { return "Background session · \(session.model.name)" }
+        return session.isSelection ? "Selected · \(session.model.name)" : session.model.name
+    }
+
+    private var latestModelLabel: String? {
+        guard let session = card.latestModel else { return nil }
+        return session.isSelection ? "Selected · \(session.model.name)" : "Last used · \(session.model.name)"
     }
 
     private var executingContent: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 AgentBadgeIcon(agent: card.agent)
                 Text(card.agent.displayName)
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
 
-                if preferences.showCPURAM, let proc = card.processSnapshot, proc.isRunning {
-                    Text(formatResources(proc))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
+                Spacer(minLength: 8)
 
                 if let firstTool = card.inFlightTools.first {
                     let elapsed = max(0, Int(now.timeIntervalSince(firstTool.timestamp)))
-                    HStack(spacing: 4) {
-                        Circle().fill(Color.green).frame(width: 5, height: 5)
-                        Text("Running · \(FormatHelpers.durationSeconds(elapsed))")
-                            .font(.caption2.weight(.medium).monospacedDigit())
-                            .foregroundStyle(.green)
-                    }
+                    statusPill(dotColor: .green, text: "Running · \(FormatHelpers.durationSeconds(elapsed))")
                 }
+
+                disclosureChevron
             }
 
-            ForEach(card.inFlightTools) { tool in
-                VStack(alignment: .leading, spacing: 2) {
-                    if preferences.isVisible(.operation) {
-                        Text(tool.summary.isEmpty ? tool.displayTitle : tool.summary)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    HStack(spacing: 4) {
-                        if let dir = tool.shortenedWorkingDirectory {
-                            Text(URL(fileURLWithPath: dir).lastPathComponent)
-                            Text("·")
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(Array(card.inFlightTools.enumerated()), id: \.element.id) { index, tool in
+                    HStack(alignment: .center, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            if preferences.isVisible(.operation) {
+                                Text(tool.summary.isEmpty ? tool.displayTitle : tool.summary)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            HStack(spacing: 4) {
+                                if let dir = tool.shortenedWorkingDirectory {
+                                    Text(URL(fileURLWithPath: dir).lastPathComponent)
+                                    Text("·")
+                                }
+                                Text(tool.category.displayName)
+                                if let model = tool.model?.name {
+                                    Text("·")
+                                    Text(model).lineLimit(1)
+                                }
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                         }
-                        Text(tool.category.displayName)
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                }
-            }
 
-            if preferences.isVisible(.childProcesses),
-               let firstChild = card.processSnapshot?.workChildProcesses.first {
-                HStack(spacing: 4) {
-                    Text("↳ \(firstChild.name)")
-                    if preferences.isVisible(.processID) {
-                        Text("· PID \(firstChild.pid)")
-                    }
-                    if let extraCount = card.processSnapshot?.workChildProcesses.count, extraCount > 1 {
-                        Text("(+\(extraCount - 1))")
+                        Spacer(minLength: 6)
+
+                        if index == 0, let metricsText = compactResourceText {
+                            resourceChip(metricsText)
+                        }
                     }
                 }
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+
+                if card.inFlightTools.isEmpty, let metricsText = compactResourceText {
+                    HStack {
+                        Spacer()
+                        resourceChip(metricsText)
+                    }
+                }
+
+                if let snap = card.processSnapshot {
+                    activeChildRow(for: snap)
+                }
             }
+            .padding(.leading, 31)
         }
     }
 
-    private func compactStatusContent(
+    private func statusCardContent(
         dotColor: Color,
         statusText: String,
         subtitle: String,
         trailingText: String?
     ) -> some View {
-        HStack(spacing: 8) {
-            AgentBadgeIcon(agent: card.agent)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                AgentBadgeIcon(agent: card.agent)
 
-            VStack(alignment: .leading, spacing: 1) {
+                Text(card.agent.displayName)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                let pillText = trailingText.map { "\(statusText) · \($0)" } ?? statusText
+                statusPill(dotColor: dotColor, text: pillText)
+
+                disclosureChevron
+            }
+
+            HStack(spacing: 8) {
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 6)
+
+                if let metricsText = compactResourceText {
+                    resourceChip(metricsText)
+                }
+            }
+            .padding(.leading, 31)
+
+            if let snap = card.processSnapshot {
+                activeChildRow(for: snap)
+                    .padding(.leading, 31)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func activeChildRow(for snapshot: AgentProcessSnapshot) -> some View {
+        let workers = snapshot.activeWorkerProcesses
+        if preferences.isVisible(.childProcesses), let firstChild = workers.first {
+            HStack(spacing: 4) {
+                Text("↳ \(workerSummaryLabel(firstChild))")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if preferences.isVisible(.processID) {
+                    Text("· PID \(firstChild.pid)")
+                }
+                if workers.count > 1 {
+                    Text("(+\(workers.count - 1))")
+                }
+            }
+            .font(.system(size: 10, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+    }
+
+    private func workerSummaryLabel(_ proc: ObservedProcess) -> String {
+        let rawCmd = (proc.commandLine ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["zsh -c ", "/bin/zsh -c ", "sh -c ", "/bin/sh -c ", "bash -c ", "/bin/bash -c "] {
+            if rawCmd.hasPrefix(prefix) {
+                let inner = String(rawCmd.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !inner.isEmpty {
+                    return inner
+                }
+            }
+        }
+        return proc.name
+    }
+
+    private func inactiveCardContent(
+        dotColor: Color,
+        statusBadge: String,
+        detailText: String?,
+        trailingTime: String?
+    ) -> some View {
+        let metricsText = compactResourceText
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                AgentBadgeIcon(agent: card.agent, compact: true)
+                Text(card.agent.displayName)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
                 HStack(spacing: 5) {
-                    Text(card.agent.displayName)
-                        .font(.caption.weight(.semibold))
-                    if preferences.showCPURAM, let proc = card.processSnapshot, proc.isRunning {
-                        Text(formatResources(proc))
-                            .font(.system(size: 10).monospacedDigit())
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 5, height: 5)
+                    Text(trailingTime.map { "\(statusBadge) · \($0)" } ?? statusBadge)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                disclosureChevron
+            }
+
+            if detailText != nil || metricsText != nil {
+                HStack(spacing: 8) {
+                    if let detailText, !detailText.isEmpty {
+                        Text(detailText)
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    if let metricsText {
+                        resourceChip(metricsText)
                     }
                 }
-                HStack(spacing: 4) {
-                    Circle().fill(dotColor).frame(width: 5, height: 5)
-                    Text("\(statusText) · \(subtitle)")
-                        .font(.caption2)
-                        .foregroundStyle(dotColor)
-                        .lineLimit(1)
-                }
-            }
-
-            Spacer()
-
-            if let trailingText {
-                Text(trailingText)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(dotColor)
+                .padding(.leading, 27)
             }
         }
     }
 
-    private func compactSingleLineRow(dotColor: Color, label: String, trailing: String) -> some View {
-        HStack(spacing: 7) {
-            AgentBadgeIcon(agent: card.agent, compact: true)
-            Text(card.agent.displayName)
-                .font(.caption.weight(.medium))
-            Circle().fill(dotColor).frame(width: 5, height: 5)
-            Text(label)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+    private var compactResourceText: String? {
+        guard !isExpanded,
+              preferences.showCPURAM,
+              let proc = card.processSnapshot,
+              proc.isRunning else {
+            return nil
+        }
+        return formatResources(proc)
+    }
+
+    private func statusPill(dotColor: Color, text: String) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 5, height: 5)
+            Text(text)
+                .font(.caption2.weight(.medium).monospacedDigit())
+                .foregroundStyle(dotColor)
                 .lineLimit(1)
-                .truncationMode(.tail)
-            Spacer()
-            if !trailing.isEmpty {
-                Text(trailing)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 
-    private var idleSummaryText: String {
-        if let last = card.lastCompletedTool {
-            return "Idle · \(last.completedTitle.lowercased())"
-        }
-        return "Idle"
+    private func resourceChip(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10, design: .monospaced).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Color.primary.opacity(0.055))
+            )
+    }
+
+    private var disclosureChevron: some View {
+        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(.tertiary)
     }
 
     private var backgroundSubtitle: String {
-        if let first = card.processSnapshot?.workChildProcesses.first {
-            let count = card.processSnapshot?.workChildProcesses.count ?? 1
-            return count > 1 ? "\(first.name) (+\(count - 1) child)" : "\(first.name) (PID \(first.pid))"
+        let workers = card.processSnapshot?.activeWorkerProcesses ?? []
+        if let first = workers.first {
+            let label = workerSummaryLabel(first)
+            return workers.count > 1 ? "\(label) (+\(workers.count - 1) child)" : "\(label) (PID \(first.pid))"
         }
-        return "Observed child process running"
+        return "Background worker activity"
     }
 
     private var cardBackgroundColor: Color {
@@ -286,9 +430,7 @@ private struct AgentActivityCard: View {
         case .waitingForPermission: return Color.orange.opacity(0.07)
         case .generating: return Color.blue.opacity(0.06)
         case .backgroundActivity: return Color.purple.opacity(0.05)
-        case .monitoringIncomplete: return Color.orange.opacity(0.04)
-        case .disconnected: return Color.red.opacity(0.05)
-        case .idle: return Color.primary.opacity(0.03)
+        case .idle, .monitoringIncomplete, .disconnected: return Color.primary.opacity(0.03)
         }
     }
 
@@ -298,39 +440,13 @@ private struct AgentActivityCard: View {
         case .waitingForPermission: return Color.orange.opacity(0.24)
         case .generating: return Color.blue.opacity(0.18)
         case .backgroundActivity: return Color.purple.opacity(0.18)
-        case .monitoringIncomplete: return Color.orange.opacity(0.18)
-        case .disconnected: return Color.red.opacity(0.20)
-        case .idle: return Color.primary.opacity(0.06)
+        case .idle, .monitoringIncomplete, .disconnected: return Color.primary.opacity(0.06)
         }
     }
 
     private func formatResources(_ proc: AgentProcessSnapshot) -> String {
-        let memMB = Double(proc.totalMemoryBytes) / (1024 * 1024)
-        return String(format: "%.1f%% · %.0f MB", proc.totalCPUPercent, memMB)
-    }
-}
-
-struct AgentBadgeIcon: View {
-    let agent: AgentKind
-    var compact: Bool = false
-
-    var body: some View {
-        let size: CGFloat = compact ? 19 : 23
-        let markSize: CGFloat = compact ? 13 : 16
-        AgentBrandMark(agent: agent, iconSize: markSize)
-            .frame(width: size, height: size)
-            .background(
-                RoundedRectangle(cornerRadius: compact ? 5 : 6, style: .continuous)
-                    .fill(tintColor.opacity(0.14))
-            )
-    }
-
-    private var tintColor: Color {
-        switch agent {
-        case .claudeCode: return Color(red: 0.85, green: 0.47, blue: 0.34)
-        case .codex: return Color(red: 0.34, green: 0.44, blue: 0.98)
-        case .antigravity: return Color(red: 0.26, green: 0.52, blue: 0.96)
-        case .other: return .gray
-        }
+        let cpuPart = proc.isCPUSampled ? String(format: "%.1f%%", proc.totalCPUPercent) : "—"
+        let memPart = proc.isMemoryAvailable ? FormatHelpers.byteCount(proc.totalMemoryBytes, zero: "0 MB") : "—"
+        return "\(cpuPart) · \(memPart)"
     }
 }

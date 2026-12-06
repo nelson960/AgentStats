@@ -218,3 +218,28 @@ struct AntigravityArchShape: Shape {
         return path
     }
 }
+
+struct AgentBadgeIcon: View {
+    let agent: AgentKind
+    var compact: Bool = false
+
+    var body: some View {
+        let size: CGFloat = compact ? 19 : 23
+        let markSize: CGFloat = compact ? 13 : 16
+        AgentBrandMark(agent: agent, iconSize: markSize)
+            .frame(width: size, height: size)
+            .background(
+                RoundedRectangle(cornerRadius: compact ? 5 : 6, style: .continuous)
+                    .fill(tintColor.opacity(0.14))
+            )
+    }
+
+    private var tintColor: Color {
+        switch agent {
+        case .claudeCode: return Color(red: 0.85, green: 0.47, blue: 0.34)
+        case .codex: return Color(red: 0.34, green: 0.44, blue: 0.98)
+        case .antigravity: return Color(red: 0.26, green: 0.52, blue: 0.96)
+        case .other: return .gray
+        }
+    }
+}

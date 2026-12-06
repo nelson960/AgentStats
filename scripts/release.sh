@@ -13,29 +13,62 @@ if [ "$VERSION" != "$PLIST_VERSION" ]; then
   exit 1
 fi
 
+NOTARY_ARGS=()
+if [ -n "${NOTARY_KEYCHAIN_PROFILE:-}" ]; then
+  NOTARY_ARGS=(--keychain-profile "$NOTARY_KEYCHAIN_PROFILE")
+elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
+  NOTARY_ARGS=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD")
+elif [ -n "${ASC_KEY_PATH:-}" ] && [ -n "${ASC_KEY_ID:-}" ] && [ -n "${ASC_ISSUER_ID:-}" ]; then
+  NOTARY_ARGS=(--key "$ASC_KEY_PATH" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID")
+fi
+if [ "${REQUIRE_NOTARIZATION:-0}" = "1" ] &&
+   { [ -z "${DEVELOPER_ID_APP:-}" ] || [ "${#NOTARY_ARGS[@]}" -eq 0 ]; }; then
+  echo "Error: Public releases require a Developer ID Application identity and notarization credentials." >&2
+  exit 1
+fi
+
 export BUILD_UNIVERSAL="${BUILD_UNIVERSAL:-1}"
 APP_BUNDLE="$ROOT_DIR/build/AgentStats.app"
 OUT_APP_BUNDLE="$APP_BUNDLE" "$ROOT_DIR/scripts/build_app.sh"
 
 # Determine built architecture label from binaries
-ARCHS_RAW="$(lipo -archs "$APP_BUNDLE/Contents/MacOS/AgentStats" | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ *$//')"
+sorted_archs() {
+  lipo -archs "$1" | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ *$//'
+}
+
+ARCHS_RAW="$(sorted_archs "$APP_BUNDLE/Contents/MacOS/AgentStats")"
 if [ "$ARCHS_RAW" = "arm64 x86_64" ]; then
   ARCH_LABEL="universal"
 else
   ARCH_LABEL="${ARCHS_RAW// /-}"
 fi
 
-ARTIFACT_BASE="AgentStats-v${VERSION}-${ARCH_LABEL}"
-ZIP_PATH="$DIST_DIR/${ARTIFACT_BASE}.zip"
-DMG_PATH="$DIST_DIR/${ARTIFACT_BASE}.dmg"
-SHA_PATH="$DIST_DIR/${ARTIFACT_BASE}.sha256"
+if [ "${REQUIRE_NOTARIZATION:-0}" = "1" ]; then
+  HELPER_ARCHS="$(sorted_archs "$APP_BUNDLE/Contents/MacOS/event-forwarder")"
+  if [ "$ARCH_LABEL" != "universal" ] || [ "$HELPER_ARCHS" != "$ARCHS_RAW" ]; then
+    echo "Error: Public releases require arm64 and x86_64 slices in the app and the hook helper." >&2
+    exit 1
+  fi
+fi
 
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/agentstats-release.XXXXXX")"
-trap 'rm -rf "$WORK_TMP"' EXIT
+DMG_MOUNT=""
+cleanup() {
+  if [ -n "$DMG_MOUNT" ] && mount | grep -qF "on $DMG_MOUNT "; then
+    hdiutil detach "$DMG_MOUNT" -quiet || hdiutil detach "$DMG_MOUNT" -force -quiet || true
+  fi
+  rm -rf "$WORK_TMP"
+}
+trap cleanup EXIT
+ARTIFACT_BASE="AgentStats-v${VERSION}-${ARCH_LABEL}"
+ZIP_PATH="$WORK_TMP/${ARTIFACT_BASE}.zip"
+DMG_PATH="$WORK_TMP/${ARTIFACT_BASE}.dmg"
+RW_DMG_PATH="$WORK_TMP/${ARTIFACT_BASE}-rw.dmg"
+SHA_PATH="$WORK_TMP/${ARTIFACT_BASE}.sha256"
 DMG_STAGE="$WORK_TMP/dmg-stage"
+VOLNAME="AgentStats v${VERSION}"
 
-mkdir -p "$DIST_DIR" "$DMG_STAGE"
-rm -f "$ZIP_PATH" "$DMG_PATH" "$SHA_PATH"
+mkdir -p "$DMG_STAGE"
 
 cp -R "$APP_BUNDLE" "$DMG_STAGE/AgentStats.app"
 ln -s /Applications "$DMG_STAGE/Applications"
@@ -45,59 +78,28 @@ NOTARIZED="no"
 
 notarize_item() {
   local target_path="$1"
-  if [ -n "${NOTARY_KEYCHAIN_PROFILE:-}" ]; then
-    xcrun notarytool submit "$target_path" --keychain-profile "$NOTARY_KEYCHAIN_PROFILE" --wait
-    return 0
-  elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
-    xcrun notarytool submit "$target_path" \
-      --apple-id "$APPLE_ID" \
-      --team-id "$APPLE_TEAM_ID" \
-      --password "$APPLE_APP_PASSWORD" \
-      --wait
-    return 0
-  elif [ -n "${ASC_KEY_PATH:-}" ] && [ -n "${ASC_KEY_ID:-}" ] && [ -n "${ASC_ISSUER_ID:-}" ]; then
-    xcrun notarytool submit "$target_path" \
-      --key "$ASC_KEY_PATH" \
-      --key-id "$ASC_KEY_ID" \
-      --issuer "$ASC_ISSUER_ID" \
-      --wait
-    return 0
+  local result="$WORK_TMP/notary-result.json"
+  xcrun notarytool submit "$target_path" "${NOTARY_ARGS[@]}" --wait --output-format json > "$result"
+  if [ "$(plutil -extract status raw -o - "$result")" != "Accepted" ]; then
+    cat "$result" >&2
+    echo "Error: Apple did not accept $(basename "$target_path") for notarization." >&2
+    return 1
   fi
-  return 1
 }
 
 if [ -n "${DEVELOPER_ID_APP:-}" ]; then
   SIGNING_STATUS="Developer ID signed (hardened runtime, not notarized)"
-  cat > "$DMG_STAGE/README-Install.txt" <<EOF
-AgentStats v${VERSION} (${ARCH_LABEL})
-Build status: Developer ID signed
-
-1. Drag AgentStats.app to Applications.
-2. Open AgentStats from /Applications.
-3. Click Settings (gear icon) to enable Claude Code, Codex, or Antigravity hooks.
-EOF
-else
-  cat > "$DMG_STAGE/README-Install.txt" <<EOF
-AgentStats v${VERSION} (${ARCH_LABEL})
-Build status: Ad-hoc signed (not notarized by Apple)
-
-1. Drag AgentStats.app to Applications.
-2. If macOS blocks the first launch, verify you downloaded AgentStats from the
-   official GitHub repository, then go to:
-     System Settings -> Privacy & Security -> Open Anyway
-   (Or review the source code and build locally with ./scripts/build_app.sh.)
-3. Open Settings (gear icon) inside AgentStats to enable agent hooks.
-EOF
 fi
 
 # Package ZIP (before notarizing/stapling or as initial archive)
 ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
 
 if [ -n "${DEVELOPER_ID_APP:-}" ]; then
-  if notarize_item "$ZIP_PATH"; then
+  if [ "${#NOTARY_ARGS[@]}" -gt 0 ]; then
+    notarize_item "$ZIP_PATH"
     echo "Stapling notarization ticket to AgentStats.app..."
     xcrun stapler staple "$APP_BUNDLE"
-    cp -R "$APP_BUNDLE" "$DMG_STAGE/AgentStats.app"
+    ditto "$APP_BUNDLE" "$DMG_STAGE/AgentStats.app"
     rm -f "$ZIP_PATH"
     ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
     NOTARIZED="yes"
@@ -107,12 +109,80 @@ if [ -n "${DEVELOPER_ID_APP:-}" ]; then
   fi
 fi
 
-# Build compressed DMG (retry briefly for Spotlight/Finder locks on CI runners)
+# Render Retina drag-to-Applications DMG backdrop (620x380pt @ 2x)
+swift "$ROOT_DIR/scripts/render_dmg_background.swift" "$DMG_STAGE/.background/background.png"
+
+# Build temporary read-write DMG and apply Finder icon-view installer layout
+STAGE_MB="$(du -sm "$DMG_STAGE" | awk '{print $1}')"
+RW_SIZE_MB=$((STAGE_MB + 32))
 for attempt in 1 2 3; do
-  if hdiutil create -volname "AgentStats v${VERSION}" \
+  if hdiutil create -volname "$VOLNAME" \
     -srcfolder "$DMG_STAGE" \
-    -ov -format UDZO \
-    "$DMG_PATH" >/dev/null; then
+    -fs HFS+ -fsargs "-c c=64,a=16,e=16" \
+    -size "${RW_SIZE_MB}m" \
+    -ov -format UDRW \
+    "$RW_DMG_PATH" >/dev/null; then
+    break
+  fi
+  if [ "$attempt" -eq 3 ]; then
+    echo "Error: hdiutil failed to create writable DMG $RW_DMG_PATH after 3 attempts." >&2
+    exit 1
+  fi
+  sleep 2
+done
+
+DMG_MOUNT="$(hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG_PATH" | awk -F'\t' '/\/Volumes\// {print $NF}' | tail -n 1)"
+if [ -z "$DMG_MOUNT" ]; then
+  echo "Error: Failed to attach writable DMG $RW_DMG_PATH." >&2
+  exit 1
+fi
+
+if pgrep -qx WindowServer && pgrep -qx Finder; then
+  BG_FILE="$DMG_MOUNT/.background/background.png"
+  if ! osascript <<EOF
+set dmgFolder to (POSIX file "$DMG_MOUNT" as alias)
+set bgPicture to (POSIX file "$BG_FILE" as alias)
+tell application "Finder"
+  open dmgFolder
+  delay 0.5
+  set dmgWindow to front Finder window
+  set current view of dmgWindow to icon view
+  set toolbar visible of dmgWindow to false
+  set statusbar visible of dmgWindow to false
+  set pathbar visible of dmgWindow to false
+  set sidebar width of dmgWindow to 0
+  set bounds of dmgWindow to {200, 120, 820, 528}
+  set viewOpts to icon view options of dmgWindow
+  set arrangement of viewOpts to not arranged
+  set icon size of viewOpts to 112
+  set text size of viewOpts to 13
+  set background picture of viewOpts to bgPicture
+  set position of item "AgentStats.app" of dmgWindow to {165, 166}
+  set position of item "Applications" of dmgWindow to {455, 166}
+  close dmgWindow
+  open dmgFolder
+  delay 0.5
+  update dmgFolder without registering applications
+  delay 1
+  close front Finder window
+end tell
+EOF
+  then
+    echo "Warning: Finder could not apply custom DMG window layout; continuing with default folder layout." >&2
+  fi
+else
+  echo "Notice: Finder GUI session not active; skipping custom DMG window layout." >&2
+fi
+
+sync
+hdiutil detach "$DMG_MOUNT" -quiet || hdiutil detach "$DMG_MOUNT" -force -quiet
+DMG_MOUNT=""
+
+# Convert writable image to compressed read-only UDZO DMG
+for attempt in 1 2 3; do
+  if hdiutil convert "$RW_DMG_PATH" \
+    -format UDZO -imagekey zlib-level=9 \
+    -ov -o "$DMG_PATH" >/dev/null; then
     break
   fi
   if [ "$attempt" -eq 3 ]; then
@@ -121,6 +191,7 @@ for attempt in 1 2 3; do
   fi
   sleep 2
 done
+rm -f "$RW_DMG_PATH"
 
 if [ -n "${DEVELOPER_ID_APP:-}" ]; then
   codesign --force --timestamp --sign "$DEVELOPER_ID_APP" "$DMG_PATH"
@@ -130,18 +201,30 @@ if [ -n "${DEVELOPER_ID_APP:-}" ]; then
   fi
 fi
 
+if [ "${REQUIRE_NOTARIZATION:-0}" = "1" ]; then
+  ZIP_CHECK="$WORK_TMP/zip-check"
+  ditto -x -k "$ZIP_PATH" "$ZIP_CHECK"
+  codesign --verify --deep --strict --all-architectures "$ZIP_CHECK/AgentStats.app"
+  xcrun stapler validate "$ZIP_CHECK/AgentStats.app"
+  xcrun stapler validate "$DMG_PATH"
+  spctl --assess --type execute --verbose "$ZIP_CHECK/AgentStats.app"
+  spctl --assess --type open --context context:primary-signature --verbose "$DMG_PATH"
+fi
+
 (
-  cd "$DIST_DIR"
+  cd "$WORK_TMP"
   shasum -a 256 "$(basename "$ZIP_PATH")" "$(basename "$DMG_PATH")" > "$(basename "$SHA_PATH")"
 )
+mkdir -p "$DIST_DIR"
+mv "$ZIP_PATH" "$DMG_PATH" "$SHA_PATH" "$DIST_DIR/"
 
 echo ""
 echo "=== AgentStats Release Summary ==="
 echo "Version:        $VERSION"
 echo "Architectures:  $ARCHS_RAW ($ARCH_LABEL)"
 echo "Signing status: $SIGNING_STATUS"
-echo "ZIP archive:    $ZIP_PATH"
-echo "DMG image:      $DMG_PATH"
-echo "SHA-256 file:   $SHA_PATH"
+echo "ZIP archive:    $DIST_DIR/$(basename "$ZIP_PATH")"
+echo "DMG image:      $DIST_DIR/$(basename "$DMG_PATH")"
+echo "SHA-256 file:   $DIST_DIR/$(basename "$SHA_PATH")"
 echo ""
-cat "$SHA_PATH"
+cat "$DIST_DIR/$(basename "$SHA_PATH")"

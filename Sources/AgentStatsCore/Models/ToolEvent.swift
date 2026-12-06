@@ -11,7 +11,7 @@ public enum AgentKind: String, Codable, CaseIterable, Sendable, Identifiable {
     public var displayName: String {
         switch self {
         case .claudeCode: return "Claude Code"
-        case .codex: return "Codex"
+        case .codex: return "Codex (ChatGPT)"
         case .antigravity: return "Antigravity"
         case .other: return "Other"
         }
@@ -115,8 +115,8 @@ public enum EventSource: String, Codable, Sendable {
 
     public var displayLabel: String {
         switch self {
-        case .harnessHook: return "Reported by harness"
-        case .sessionLog: return "Observed in session log"
+        case .harnessHook: return "Agent hook"
+        case .sessionLog: return "Codex session log"
         case .processObservation: return "Observed by macOS"
         }
     }
@@ -132,10 +132,13 @@ public struct ToolEvent: Codable, Identifiable, Equatable, Sendable {
     public let category: ToolCategory
     public let activeTitle: String
     public let completedTitle: String
-    public let summary: String
-    public let argumentsSummary: String?
-    public let timestamp: Date
+    public internal(set) var summary: String
+    public internal(set) var model: ReportedModel?
+    public let turnID: String?
+    public internal(set) var argumentsSummary: String?
+    public var timestamp: Date
     public var completedAt: Date?
+    public var ingestedAt: Date?
     public let workingDirectory: String?
     public var status: ToolStatus
     public var duration: Double?
@@ -144,6 +147,13 @@ public struct ToolEvent: Codable, Identifiable, Equatable, Sendable {
     public let source: EventSource
     public let sourceDetail: String?
     public let processID: Int32?
+    public internal(set) var fileOperations: [FileOperationRecord]?
+    public internal(set) var formattedCommand: FormattedShellCommand?
+    public internal(set) var reportedHostname: String?
+    public var securityBlocked: Bool
+    public var securityRuleID: String?
+    public var securityIncidentID: String?
+    public var hookIncident: SecurityIncident?
 
     public init(
         id: UUID = UUID(),
@@ -156,9 +166,12 @@ public struct ToolEvent: Codable, Identifiable, Equatable, Sendable {
         activeTitle: String,
         completedTitle: String,
         summary: String,
+        model: ReportedModel? = nil,
+        turnID: String? = nil,
         argumentsSummary: String? = nil,
         timestamp: Date = Date(),
         completedAt: Date? = nil,
+        ingestedAt: Date? = nil,
         workingDirectory: String? = nil,
         status: ToolStatus = .running,
         duration: Double? = nil,
@@ -166,7 +179,14 @@ public struct ToolEvent: Codable, Identifiable, Equatable, Sendable {
         errorMessage: String? = nil,
         source: EventSource = .harnessHook,
         sourceDetail: String? = nil,
-        processID: Int32? = nil
+        processID: Int32? = nil,
+        fileOperations: [FileOperationRecord]? = nil,
+        formattedCommand: FormattedShellCommand? = nil,
+        reportedHostname: String? = nil,
+        securityBlocked: Bool = false,
+        securityRuleID: String? = nil,
+        securityIncidentID: String? = nil,
+        hookIncident: SecurityIncident? = nil
     ) {
         self.id = id
         self.sessionID = sessionID
@@ -178,9 +198,12 @@ public struct ToolEvent: Codable, Identifiable, Equatable, Sendable {
         self.activeTitle = activeTitle
         self.completedTitle = completedTitle
         self.summary = summary
+        self.model = model
+        self.turnID = turnID
         self.argumentsSummary = argumentsSummary
         self.timestamp = timestamp
         self.completedAt = completedAt
+        self.ingestedAt = ingestedAt
         self.workingDirectory = workingDirectory
         self.status = status
         self.duration = duration
@@ -189,6 +212,13 @@ public struct ToolEvent: Codable, Identifiable, Equatable, Sendable {
         self.source = source
         self.sourceDetail = sourceDetail
         self.processID = processID
+        self.fileOperations = fileOperations
+        self.formattedCommand = formattedCommand
+        self.reportedHostname = reportedHostname
+        self.securityBlocked = securityBlocked
+        self.securityRuleID = securityRuleID
+        self.securityIncidentID = securityIncidentID
+        self.hookIncident = hookIncident
     }
 
     public var displayTitle: String {
