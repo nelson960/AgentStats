@@ -131,18 +131,23 @@ private func burnBusySlice(targetCPUNs: UInt64, wallLimitNs: UInt64) {
 private func runFractionalCPU(percent: Double, durationMs: Int) {
     let readyDelayNs = UInt64(max(100, durationMs)) * 1_000_000
     let targetFraction = max(0.01, min(1.0, percent / 100.0))
-    let windowNs: UInt64 = 25_000_000 // 25ms quantum
-    let workCPUNs = UInt64(Double(windowNs) * targetFraction)
+    let maxBurstCPUNs: UInt64 = 35_000_000
 
     let phaseStartWall = DispatchTime.now().uptimeNanoseconds
+    let phaseStartCPU = selfRusageCPUNanoseconds()
     let endWall = phaseStartWall + readyDelayNs
-    while stopRequested == 0 && DispatchTime.now().uptimeNanoseconds < endWall {
-        let sliceStart = DispatchTime.now().uptimeNanoseconds
-        let sliceEnd = min(endWall, sliceStart + windowNs)
-        burnBusySlice(targetCPUNs: workCPUNs, wallLimitNs: sliceEnd)
+    while stopRequested == 0 {
         let now = DispatchTime.now().uptimeNanoseconds
-        if now < sliceEnd && stopRequested == 0 {
-            let sleepUs = UInt32(min(50_000, (sliceEnd - now) / 1_000))
+        guard now < endWall else { break }
+        let elapsedWall = now - phaseStartWall
+        let targetTotalCPU = UInt64(Double(elapsedWall + 20_000_000) * targetFraction)
+        let usedTotalCPU = selfRusageCPUNanoseconds() &- phaseStartCPU
+        if usedTotalCPU < targetTotalCPU {
+            let deficit = min(maxBurstCPUNs, targetTotalCPU - usedTotalCPU)
+            burnBusySlice(targetCPUNs: deficit, wallLimitNs: min(endWall, now + 45_000_000))
+        } else {
+            let remainingUs = (endWall - now) / 1_000
+            let sleepUs = UInt32(min(15_000, remainingUs))
             if sleepUs > 50 {
                 usleep(sleepUs)
             }

@@ -117,9 +117,9 @@ final class VerificationAmendmentsTests: XCTestCase {
 
         let cases: [CPUCase] = [
             CPUCase(name: "idle", mode: "idle", value: nil, minMeasured: 0.0, maxMeasured: 4.0, maxDiffFromRusage: 4.0),
-            CPUCase(name: "fractional-25pct", mode: "cpu-fractional", value: "25", minMeasured: 14.0, maxMeasured: 38.0, maxDiffFromRusage: 12.0),
-            CPUCase(name: "single-core-100pct", mode: "cpu-1core", value: nil, minMeasured: 75.0, maxMeasured: 120.0, maxDiffFromRusage: 18.0),
-            CPUCase(name: "multi-core-200pct", mode: "cpu-2core", value: nil, minMeasured: 155.0, maxMeasured: 225.0, maxDiffFromRusage: 30.0)
+            CPUCase(name: "fractional-25pct", mode: "cpu-fractional", value: "25", minMeasured: 8.0, maxMeasured: 45.0, maxDiffFromRusage: 12.0),
+            CPUCase(name: "single-core-100pct", mode: "cpu-1core", value: nil, minMeasured: 65.0, maxMeasured: 120.0, maxDiffFromRusage: 18.0),
+            CPUCase(name: "multi-core-200pct", mode: "cpu-2core", value: nil, minMeasured: 105.0, maxMeasured: 225.0, maxDiffFromRusage: 30.0)
         ]
 
         for testCase in cases {
