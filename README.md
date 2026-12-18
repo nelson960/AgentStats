@@ -82,10 +82,12 @@ Antigravity sends tool starts and completions through hooks. AgentStats follows 
 - **Local-first:** No external servers, analytics, or telemetry.
 - **Privacy-conscious:** Known credential patterns are redacted before event metadata is written to disk.
 - **Metadata only:** No conversation text, model responses, or full tool outputs are intentionally collected.
-- **Automatic cleanup:** AgentStats keeps up to seven days of local activity, subject to storage limits. Cleanup runs at launch and after wake. Codex retains its own session logs independently.
+- **Automatic cleanup:** Detailed local history follows the configured retention period (30 days by default), subject to storage limits. Cleanup runs at launch and after wake. Codex retains its own session logs independently.
 - **Non-invasive:** AgentStats does not modify agent permissions, approval policies, or sandbox behavior.
-- **Hooks off:** Disabling an integration removes AgentStats' hook entries and stops cached hooks from recording or enforcing rules. Codex session-log activity and macOS process, disk, and network observation remain available.
+- **Hooks off:** Disabling an integration removes AgentStats' hook entries and stops cached hooks from recording or enforcing rules. Enabled macOS protection continues independently of the hooks.
 - **App location:** Keep `AgentStats.app` in `/Applications`. If you move the app after enabling hooks, open **Settings** and click **Repair**.
+
+Optional Endpoint Security requires Full Disk Access to enforce core protected file, execution and process-interference rules. The optional Network Filter can deny new outbound connections to explicitly blocked destinations from independently attributed agent processes, including local TCP and UDP destinations. Explicit destination blocks apply across attributed agents until the destination rule is changed. Established connections, missing destination metadata, detached processes whose ancestry cannot be established, and hosted tool execution have limited coverage. Both extensions may continue enforcing their applied policies while AgentStats is closed.
 
 ### Local data
 
@@ -94,6 +96,7 @@ AgentStats stores its data in `~/Library/Application Support/AgentStats/`.
 - `history.sqlite` and its `-wal` and `-shm` sidecar files hold indexed activity, affected files and other resources, and Guard incidents.
 - `spool/` and `journal/` hold daily JSONL records for ingestion and recovery.
 - `guard-config.json` and `exceptions/` hold Guard policy and temporary exceptions. The same directory holds Guard marker and lock files.
+- When optional Endpoint Security protected policy handling is configured, the extension stores the authoritative policy for each macOS account in `/private/var/db/com.agentstats.app/<uid>/`. This directory is owned by root. The Network Filter's managed macOS configuration also stores the applied versioned policy. The user-owned Guard JSON is the hook policy projection.
 - macOS stores display and other app preferences under `com.agentstats.app`.
 
 ---
@@ -108,20 +111,25 @@ swift test
 ./scripts/release.sh     # outputs dist/*.zip, *.dmg, *.sha256
 ```
 
-Local `./scripts/release.sh` builds an ad-hoc signed universal archive by default. When Developer ID credentials are configured on GitHub, the release workflow signs, notarizes, and runs Gatekeeper checks (`REQUIRE_NOTARIZATION=1`); otherwise it publishes an ad-hoc signed universal archive.
+Local `./scripts/release.sh` builds an ad-hoc signed universal archive for testing unless Developer ID signing is configured. Developer ID builds include both system extensions and require matching host, Endpoint Security and Network Extension provisioning profiles. Public GitHub releases require Developer ID signing, both universal system extensions, Apple notarization and Gatekeeper validation. Configure the three `AGENTSTATS_*_PROFILE_BASE64` secrets in addition to the signing and notarization credentials before tagging a release.
 
 ---
 
 ## Uninstall
 
-1. In **AgentStats → Settings**, click **Remove All** (or **Disable Hooks** / **Remove** for each agent), turn off **Launch AgentStats at login**, and click **Quit AgentStats**. If Settings reports an error, repair the listed config and retry removal.
+1. In **AgentStats → Settings**, switch Guard to Monitor, disable the agent integrations, turn off **Launch AgentStats at login**, and click **Quit AgentStats**. If Settings reports an error, repair the listed config and retry removal.
    If you already deleted the app, remove only the AgentStats `event-forwarder` entries from `~/.claude/settings.json` and `~/.codex/hooks.json`, and the `agentstats` group from `~/.gemini/config/hooks.json` and the legacy `~/.gemini/antigravity/hooks.json` wherever present. Preserve other settings and reload any running harness sessions.
-2. Remove the app, its local data, and its preferences. If the app is installed elsewhere, replace the app path with its actual location. This permanently deletes AgentStats history, incidents, and rules.
+2. If you enabled the optional system extensions, turn both off in **System Settings → General → Login Items & Extensions**. In **System Settings → Network → Filters & Proxies** (or **VPN & Filters**), turn off and remove the AgentStats Network Filter configuration if it remains listed. This removes the filter's managed policy as well as disabling its traffic filtering.
+3. Remove the app, its local data, and its preferences. If the app is installed elsewhere, replace the app path with its actual location. This permanently deletes AgentStats history, incidents, and rules.
    ```bash
    rm -rf "/Applications/AgentStats.app" "$HOME/Library/Application Support/AgentStats"
    defaults delete com.agentstats.app
    ```
-3. Optionally remove the hook configuration backups AgentStats created. Agent session logs and any activity exports you saved elsewhere are separate.
+   If you configured protected Endpoint Security policy handling, remove the root-owned policy for your current account after disabling the extensions. Administrator authorization is required for this deletion.
+   ```bash
+   sudo rm -rf "/private/var/db/com.agentstats.app/$(id -u)"
+   ```
+4. Optionally remove the hook configuration backups AgentStats created. Agent session logs and any activity exports you saved elsewhere are separate.
    ```bash
    rm -f ~/.claude/settings.json.agentstats.bak \
          ~/.codex/hooks.json.agentstats.bak \

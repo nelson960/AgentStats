@@ -82,7 +82,7 @@ final class SecurityStorageAndDecisionTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let store = GuardPolicyStore(rootDirectory: root)
-        try store.update { $0.blockNewTools = true }
+        try store.update { $0.blockedSessions = ["test"] }
         let lease = try AppLivenessLease.acquire(rootDirectory: root)
         defer { lease.release() }
         try store.setHooksDisabled(true, for: .antigravity)
@@ -98,7 +98,7 @@ final class SecurityStorageAndDecisionTests: XCTestCase {
         try store.setHooksDisabled(false, for: .antigravity)
         let enabled = HookGuardEvaluator.evaluateHook(agent: .antigravity, hookEventHint: "PreToolUse",
             rawStdinData: payload, guardRootDirectory: root)
-        XCTAssertEqual(enabled.annotatedEnvelope?.securityRuleID, "emergency-block-new-tools")
+        XCTAssertEqual(enabled.annotatedEnvelope?.securityRuleID, "emergency-session-block")
         XCTAssertTrue(enabled.shouldAppendToSpool)
     }
 

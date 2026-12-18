@@ -16,7 +16,7 @@ permissions:
 jobs:
   build-release:
     name: Build macOS Release Assets
-    runs-on: macos-15
+    runs-on: xcode-27
 
     steps:
       - name: Checkout repository
@@ -61,6 +61,23 @@ jobs:
       - name: Run unit tests
         run: swift test
 
+      - name: Install system extension provisioning profiles
+        if: steps.signing.outputs.has_cert == 'true'
+        env:
+          HOST_PROFILE_BASE64: ${{ secrets.AGENTSTATS_HOST_PROFILE_BASE64 }}
+          ES_PROFILE_BASE64: ${{ secrets.AGENTSTATS_ES_PROFILE_BASE64 }}
+          NE_PROFILE_BASE64: ${{ secrets.AGENTSTATS_NE_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          [[ -n "$HOST_PROFILE_BASE64" && -n "$ES_PROFILE_BASE64" && -n "$NE_PROFILE_BASE64" ]] || { echo "Missing Developer ID provisioning profiles" >&2; exit 1; }
+          profile_dir="$RUNNER_TEMP/agentstats-profiles"
+          mkdir -m 700 "$profile_dir"
+          printf '%s' "$HOST_PROFILE_BASE64" | base64 --decode > "$profile_dir/AgentStats_Developer_ID.provisionprofile"
+          printf '%s' "$ES_PROFILE_BASE64" | base64 --decode > "$profile_dir/AgentStats_ES_Developer_ID.provisionprofile"
+          printf '%s' "$NE_PROFILE_BASE64" | base64 --decode > "$profile_dir/AgentStats_NE_Developer_ID.provisionprofile"
+          chmod 600 "$profile_dir/"*.provisionprofile
+          echo "PROVISIONING_DIR=$profile_dir" >> "$GITHUB_ENV"
+
       - name: Build ZIP, DMG, and SHA-256 checksums
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -69,7 +86,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           BUILD_UNIVERSAL: "1"
-          REQUIRE_NOTARIZATION: ${{ steps.signing.outputs.has_cert == 'true' && '1' || '0' }}
+          REQUIRE_NOTARIZATION: ${{ (github.ref_type == 'tag' || steps.signing.outputs.has_cert == 'true') && '1' || '0' }}
         run: ./scripts/release.sh
 
       - name: Clean up temporary signing keychain

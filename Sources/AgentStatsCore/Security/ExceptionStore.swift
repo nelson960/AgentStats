@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public struct ScopedExceptionRecord: Codable, Equatable, Identifiable, Sendable {
     public let exceptionID: String
@@ -77,11 +78,26 @@ public final class ExceptionStore: @unchecked Sendable {
         }) ?? []
     }
 
+    public func revoke(id: String) {
+        remove(id: id)
+    }
+
     public func remove(id: String) {
         guard Self.isValidIdentifier(id) else { return }
         try? withCrossProcessLock {
             let fileURL = exceptionsDirectory.appendingPathComponent("\(id).json")
             try? FileManager.default.removeItem(at: fileURL)
+        }
+    }
+
+    public func invalidateSession(sessionID: String, agent: AgentKind? = nil) {
+        guard !sessionID.isEmpty else { return }
+        try? withCrossProcessLock {
+            let active = pruneAndLoadLocked(now: Date())
+            for record in active where record.sessionID == sessionID && (agent == nil || record.agent == agent) {
+                let fileURL = exceptionsDirectory.appendingPathComponent("\(record.exceptionID).json")
+                try? FileManager.default.removeItem(at: fileURL)
+            }
         }
     }
 
@@ -109,39 +125,87 @@ public final class ExceptionStore: @unchecked Sendable {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         now: Date = Date()
     ) -> ScopedExceptionMatch? {
-        // An exception cannot be granted without holding the cross-process lock.
-        try? withCrossProcessLock {
+        guard let ruleID = matchedRuleIDs.first, !candidateResources.isEmpty else { return nil }
+        for resource in candidateResources where !resource.isEmpty {
+            if let matches = consumeMatchingExceptionsAtomic(
+                [(ruleID: ruleID, resource: resource, operation: operation)],
+                agent: agent,
+                sessionID: sessionID,
+                workspacePath: workspacePath,
+                homeDirectory: homeDirectory,
+                now: now
+            ), let first = matches.first {
+                return first
+            }
+        }
+        return nil
+    }
+
+    /// All-or-nothing atomic verification & consumption across multiple overlapping rule matches.
+    /// Never consumes any one-time exception if another required rule lacks an active exception.
+    public func consumeMatchingExceptionsAtomic(
+        _ requirements: [(ruleID: String, resource: String, operation: RuleOperation)],
+        agent: AgentKind,
+        sessionID: String?,
+        workspacePath: String? = nil,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        now: Date = Date()
+    ) -> [ScopedExceptionMatch]? {
+        guard !requirements.isEmpty, let sessionID, !sessionID.isEmpty, hasAnyExceptionFilesFast() else {
+            return nil
+        }
+        return try? withCrossProcessLock {
             let active = pruneAndLoadLocked(now: now)
             guard !active.isEmpty else { return nil }
 
-            let canonicalCandidates = candidateResources
-                .filter { !$0.isEmpty }
-                .map { operation == .mcp || operation == .network
-                    ? $0 : ProtectedPaths.canonicalize($0, relativeTo: workspacePath, homeDirectory: homeDirectory) }
+            var matchedRecords: [ScopedExceptionRecord] = []
+            for req in requirements {
+                let canonicalResource = req.operation == .mcp || req.operation == .network
+                    ? req.resource
+                    : ProtectedPaths.canonicalize(req.resource, relativeTo: workspacePath, homeDirectory: homeDirectory)
+                guard let record = active.first(where: { rec in
+                    rec.agent == agent &&
+                    rec.operation == req.operation &&
+                    rec.sessionID == sessionID &&
+                    rec.ruleID == req.ruleID &&
+                    rec.resourcePath == canonicalResource
+                }) else {
+                    return nil
+                }
+                if !matchedRecords.contains(where: { $0.exceptionID == record.exceptionID }) {
+                    matchedRecords.append(record)
+                }
+            }
 
-            for record in active {
-                guard record.agent == agent, record.operation == operation,
-                      let expectedSession = record.sessionID, !expectedSession.isEmpty, expectedSession == sessionID,
-                      let expectedRule = record.ruleID, matchedRuleIDs.contains(expectedRule),
-                      canonicalCandidates.contains(record.resourcePath) else { continue }
-
+            var consumedResults: [ScopedExceptionMatch] = []
+            for record in matchedRecords {
                 if record.oneTimeUse {
                     let fileURL = exceptionsDirectory.appendingPathComponent("\(record.exceptionID).json")
                     try FileManager.default.removeItem(at: fileURL)
                 }
-
-                return ScopedExceptionMatch(
+                consumedResults.append(ScopedExceptionMatch(
                     exceptionID: record.exceptionID,
                     sessionID: record.sessionID,
                     operation: record.operation,
                     resourcePath: record.resourcePath,
                     ruleID: record.ruleID,
                     oneTimeUse: record.oneTimeUse
-                )
+                ))
             }
-
-            return nil
+            return consumedResults
         }
+    }
+
+    private func hasAnyExceptionFilesFast() -> Bool {
+        guard let dir = opendir(exceptionsDirectory.path) else { return false }
+        defer { closedir(dir) }
+        while let entry = readdir(dir) {
+            let name = withUnsafeBytes(of: entry.pointee.d_name) { ptr in
+                String(cString: ptr.baseAddress!.assumingMemoryBound(to: CChar.self))
+            }
+            if name.hasSuffix(".json") { return true }
+        }
+        return false
     }
 
     private func pruneAndLoadLocked(now: Date) -> [ScopedExceptionRecord] {

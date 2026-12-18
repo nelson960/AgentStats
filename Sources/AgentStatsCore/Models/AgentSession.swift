@@ -100,6 +100,16 @@ public struct ObservedNetworkConnection: Codable, Identifiable, Equatable, Senda
     public let lastObservedAt: Date
     public let isActive: Bool
     public let hostname: String?
+    public let bytesCount: UInt64?
+
+    /// Descriptor presence is distinct from a live TCP connection or listener.
+    public var isConnectionActive: Bool {
+        guard isActive else { return false }
+        if protocolName == "TCP" {
+            return ["LISTEN", "SYN_SENT", "SYN_RCVD", "ESTABLISHED"].contains(state)
+        }
+        return true
+    }
 
     public init(
         pid: Int32,
@@ -115,7 +125,8 @@ public struct ObservedNetworkConnection: Codable, Identifiable, Equatable, Senda
         lastObservedAt: Date = Date(),
         isActive: Bool = true,
         hostname: String? = nil,
-        observationKey: String? = nil
+        observationKey: String? = nil,
+        bytesCount: UInt64? = nil
     ) {
         self.observationKey = observationKey
         self.pid = pid
@@ -139,6 +150,7 @@ public struct ObservedNetworkConnection: Codable, Identifiable, Equatable, Senda
         self.lastObservedAt = lastObservedAt
         self.isActive = isActive
         self.hostname = hostname
+        self.bytesCount = bytesCount
     }
 
     public var destination: String {
@@ -303,6 +315,7 @@ public struct AgentHealthSummary: Identifiable, Equatable, Sendable {
     public let lastEventAt: Date?
     public let lastEventSource: EventSource?
     public let lastHookEventAt: Date?
+    public let sessionLogAvailable: Bool
 
     public init(
         agent: AgentKind,
@@ -312,7 +325,8 @@ public struct AgentHealthSummary: Identifiable, Equatable, Sendable {
         activeSessionCount: Int,
         lastEventAt: Date?,
         lastEventSource: EventSource?,
-        lastHookEventAt: Date? = nil
+        lastHookEventAt: Date? = nil,
+        sessionLogAvailable: Bool = false
     ) {
         self.agent = agent
         self.badge = badge
@@ -322,6 +336,7 @@ public struct AgentHealthSummary: Identifiable, Equatable, Sendable {
         self.lastEventAt = lastEventAt
         self.lastEventSource = lastEventSource
         self.lastHookEventAt = lastHookEventAt
+        self.sessionLogAvailable = sessionLogAvailable
     }
 }
 

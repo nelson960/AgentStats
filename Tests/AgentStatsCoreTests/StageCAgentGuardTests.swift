@@ -126,7 +126,7 @@ final class StageCAgentGuardTests: XCTestCase {
         try FileManager.default.createDirectory(at: siblingProject, withIntermediateDirectories: true)
 
         var policy = GuardPolicySnapshot.defaultPolicy()
-        policy.mode = .warn
+        policy.mode = .protect
         policy.approvedWorkspaces = [WorkspaceException(path: projectInDocs.path)]
 
         // Inside approved workspace inside ~/Documents -> waived cleanly
@@ -215,7 +215,7 @@ final class StageCAgentGuardTests: XCTestCase {
         let correlator = ActivityCorrelator(correlationWindowSeconds: 120, rateLimitWindowSeconds: 60)
 
         var policy = GuardPolicySnapshot.defaultPolicy()
-        policy.mode = .warn
+        policy.mode = .protect
 
         let now = Date()
         let workspace = fakeHome.appendingPathComponent("app", isDirectory: true)

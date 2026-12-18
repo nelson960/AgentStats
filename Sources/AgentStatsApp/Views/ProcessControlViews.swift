@@ -3,6 +3,7 @@ import AgentStatsCore
 
 struct StopConfirmationSheet: View {
     let plan: ProcessStopPlan
+    var compact: Bool = false
     let onConfirm: (_ forceKill: Bool) -> Void
     let onCancel: () -> Void
 
@@ -23,15 +24,6 @@ struct StopConfirmationSheet: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-            }
-
-            if plan.blockNewToolsFirst {
-                Text("Agent Guard saves the emergency block before signaling processes. Only sessions that honor a supported pre-tool hook can enforce it.")
-                    .font(.caption)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.orange.opacity(0.12)))
             }
 
             if plan.targets.isEmpty {
@@ -87,7 +79,7 @@ struct StopConfirmationSheet: View {
             HStack {
                 Button("Cancel", role: .cancel, action: onCancel)
                 Spacer()
-                Button(plan.blockNewToolsFirst ? "Block & Stop" : "Confirm Stop", role: .destructive) {
+                Button("Confirm Stop", role: .destructive) {
                     onConfirm(forceKillIfNeeded)
                 }
                 .buttonStyle(.borderedProminent)
@@ -95,13 +87,12 @@ struct StopConfirmationSheet: View {
             }
         }
         .padding(16)
-        .frame(width: 420)
+        .frame(width: compact ? 378 : 420)
     }
 }
 
 struct StopResultBanner: View {
     let result: ProcessStopResult
-    let onClearEmergencyBlock: () -> Void
     let onDismiss: () -> Void
 
     var body: some View {
@@ -131,24 +122,6 @@ struct StopResultBanner: View {
                     Text("Skipped PID \(fail.pid) (\(fail.name)): \(fail.reason)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                }
-            }
-
-            if let message = result.blockErrorMessage ?? result.blockCoverageMessage {
-                Text(message)
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-            }
-
-            if result.emergencyPolicySaved {
-                HStack {
-                    Text("Emergency block requested.")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                    Spacer()
-                    Button("Resume New Tools", action: onClearEmergencyBlock)
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
                 }
             }
         }

@@ -9,7 +9,9 @@ let package = Package(
     products: [
         .library(name: "AgentStatsCore", targets: ["AgentStatsCore"]),
         .executable(name: "event-forwarder", targets: ["EventForwarder"]),
-        .executable(name: "AgentStats", targets: ["AgentStatsApp"])
+        .executable(name: "AgentStats", targets: ["AgentStatsApp"]),
+        .executable(name: "AgentStatsEndpointSecurity", targets: ["AgentStatsEndpointSecurity"]),
+        .executable(name: "AgentStatsNetworkFilter", targets: ["AgentStatsNetworkFilter"])
     ],
     targets: [
         .target(
@@ -19,7 +21,8 @@ let package = Package(
                 .swiftLanguageMode(.v5)
             ],
             linkerSettings: [
-                .linkedLibrary("sqlite3")
+                .linkedLibrary("sqlite3"),
+                .linkedLibrary("bsm")
             ]
         ),
         .executableTarget(
@@ -40,7 +43,34 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
-                .linkedFramework("ServiceManagement")
+                .linkedFramework("ServiceManagement"),
+                .linkedFramework("SystemExtensions"),
+                .linkedFramework("NetworkExtension")
+            ]
+        ),
+        .executableTarget(
+            name: "AgentStatsEndpointSecurity",
+            dependencies: ["AgentStatsCore"],
+            path: "Sources/AgentStatsEndpointSecurity",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ],
+            linkerSettings: [
+                .linkedLibrary("EndpointSecurity"),
+                .linkedFramework("Security")
+            ]
+        ),
+        .executableTarget(
+            name: "AgentStatsNetworkFilter",
+            dependencies: ["AgentStatsCore"],
+            path: "Sources/AgentStatsNetworkFilter",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ],
+            linkerSettings: [
+                .linkedFramework("NetworkExtension"),
+                .linkedFramework("Network"),
+                .linkedFramework("Security")
             ]
         ),
         .testTarget(

@@ -79,4 +79,101 @@ final class RedactorAndSummaryTests: XCTestCase {
         XCTAssertEqual(capitalPathRead.category, .file)
         XCTAssertEqual(capitalPathRead.summary, "Sources/AgentStatsApp/Views/PopoverView.swift")
     }
+
+    func testPhaseAOperationCategoriesAndPrivacyRedaction() {
+        // 1. Browser navigation/interactions
+        let agBrowser = ActivitySummaryBuilder.build(
+            toolName: "webview_browser",
+            input: ["intention": "Inspect localhost UI", "script": "page.goto('https://example.com/app')"],
+            workingDirectory: nil
+        )
+        XCTAssertEqual(agBrowser.category, .browser)
+        XCTAssertEqual(agBrowser.summary, "Inspect localhost UI")
+
+        let pwMCP = ActivitySummaryBuilder.build(
+            toolName: "mcp__playwright__browser_navigate",
+            input: ["url": "https://docs.example.org/guide"],
+            workingDirectory: nil
+        )
+        XCTAssertEqual(pwMCP.category, .browser)
+        XCTAssertEqual(pwMCP.reportedHostname, "docs.example.org")
+
+        // 2. Computer use (keystroke content must never be stored)
+        let cuaClick = ActivitySummaryBuilder.build(
+            toolName: "mcp__cua_repl__js",
+            input: ["title": "Clicking Save in Safari", "code": "await sky.click({ app: \"Safari\", x: 100, y: 200 });"],
+            workingDirectory: nil
+        )
+        XCTAssertEqual(cuaClick.category, .computerUse)
+        XCTAssertEqual(cuaClick.summary, "Clicking Save in Safari")
+
+        let osaKeystroke = ActivitySummaryBuilder.build(
+            toolName: "Bash",
+            input: ["command": "osascript -e 'tell application \"System Events\" to keystroke \"super_secret_pw\"'"],
+            workingDirectory: nil
+        )
+        XCTAssertEqual(osaKeystroke.category, .computerUse)
+        XCTAssertFalse(osaKeystroke.summary.contains("super_secret_pw"))
+        XCTAssertFalse((osaKeystroke.argumentsSummary ?? "").contains("super_secret_pw"))
+        XCTAssertFalse((osaKeystroke.formattedCommand?.rawRedactedCommand ?? "").contains("super_secret_pw"))
+
+        // 3. Screen capture
+        let screenCap = ActivitySummaryBuilder.build(
+            toolName: "exec_command",
+            input: ["cmd": "screencapture -x /tmp/window.png"],
+            workingDirectory: nil
+        )
+        XCTAssertEqual(screenCap.category, .screenCapture)
+        XCTAssertEqual(screenCap.formattedCommand?.executable, "screencapture")
+
+        let claudeShot = ActivitySummaryBuilder.build(
+            toolName: "computer",
+            input: ["action": "screenshot"],
+            workingDirectory: nil
+        )
+        XCTAssertEqual(claudeShot.category, .screenCapture)
+
+        // 4. Clipboard (piped secret must never be stored)
+        let pbcopy = ActivitySummaryBuilder.build(
+            toolName: "Bash",
+            input: ["command": "printf 'top-secret-clipboard-token' | pbcopy"],
+            workingDirectory: nil
+        )
+        XCTAssertEqual(pbcopy.category, .clipboard)
+        XCTAssertFalse(pbcopy.summary.contains("top-secret-clipboard-token"))
+        XCTAssertFalse((pbcopy.formattedCommand?.rawRedactedCommand ?? "").contains("top-secret-clipboard-token"))
+
+        let pbpaste = ActivitySummaryBuilder.build(
+            toolName: "Bash",
+            input: ["command": "pbpaste"],
+            workingDirectory: nil
+        )
+        XCTAssertEqual(pbpaste.category, .clipboard)
+
+        // 5. App control & desktop automation
+        let openApp = ActivitySummaryBuilder.build(
+            toolName: "run_command",
+            input: ["command": "open -a Simulator"],
+            workingDirectory: nil
+        )
+        XCTAssertEqual(openApp.category, .automation)
+
+        // 6. Remote tools & services
+        let codexRemote = ActivitySummaryBuilder.build(
+            toolName: "mcp__codex_apps__github__list_repositories",
+            input: [:],
+            workingDirectory: nil
+        )
+        XCTAssertEqual(codexRemote.category, .remote)
+        XCTAssertEqual(codexRemote.summary, "codex_apps.github_list_repositories")
+
+        let sshCmd = ActivitySummaryBuilder.build(
+            toolName: "Bash",
+            input: ["command": "ssh deploy@prod.example.internal hostname"],
+            workingDirectory: nil
+        )
+        XCTAssertEqual(sshCmd.category, .remote)
+        XCTAssertEqual(sshCmd.reportedHostname, "prod.example.internal")
+        XCTAssertEqual(sshCmd.formattedCommand?.executable, "ssh")
+    }
 }

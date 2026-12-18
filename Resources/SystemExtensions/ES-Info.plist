@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>AgentStats Endpoint Security</string>
+	<key>CFBundleExecutable</key>
+	<string>AgentStatsEndpointSecurity</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.agentstats.app.endpoint-security</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>AgentStats Endpoint Security</string>
+	<key>CFBundlePackageType</key>
+	<string>SYSX</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.3.0</string>
+	<key>CFBundleVersion</key>
+	<string>16</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSEndpointSecurityMachServiceName</key>
+	<string>G3ZVF4UD2K.com.agentstats.app.es</string>
+	<key>NSSystemExtensionUsageDescription</key>
+	<string>AgentStats uses Endpoint Security to attribute agent subprocess activity and enforce independent local security rules.</string>
+</dict>
+</plist>

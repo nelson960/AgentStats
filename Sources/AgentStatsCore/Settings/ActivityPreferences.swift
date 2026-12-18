@@ -2,6 +2,21 @@ import Foundation
 import Combine
 import ServiceManagement
 
+public enum AppAppearance: String, CaseIterable, Codable, Identifiable, Sendable {
+    case system = "system"
+    case light = "light"
+    case dark = "dark"
+
+    public var id: String { rawValue }
+    public var label: String {
+        switch self {
+        case .system: return "System"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        }
+    }
+}
+
 public enum ActivityLimit: Int, CaseIterable, Codable, Identifiable, Sendable {
     case five = 5
     case ten = 10
@@ -91,6 +106,25 @@ public enum AgentFilterOption: String, CaseIterable, Codable, Identifiable, Send
     case antigravity = "antigravity"
     case other = "other"
 
+    public static let filterCases: [AgentFilterOption] = [.all, .claudeCode, .codex, .antigravity]
+
+    public static func visibleCases(disabledAgents: Set<AgentKind>) -> [AgentFilterOption] {
+        filterCases.filter { option in
+            guard let kind = option.agentKind else { return true }
+            return !disabledAgents.contains(kind)
+        }
+    }
+
+    public var agentKind: AgentKind? {
+        switch self {
+        case .all: return nil
+        case .claudeCode: return .claudeCode
+        case .codex: return .codex
+        case .antigravity: return .antigravity
+        case .other: return .other
+        }
+    }
+
     public var id: String { rawValue }
     public var label: String {
         switch self {
@@ -120,7 +154,14 @@ public enum ToolFilterOption: String, CaseIterable, Codable, Identifiable, Senda
     case web = "web"
     case mcp = "mcp"
     case browser = "browser"
+    case computerUse = "computer_use"
+    case screenCapture = "screen_capture"
+    case clipboard = "clipboard"
+    case automation = "automation"
+    case remote = "remote"
     case subagent = "subagent"
+    case media = "media"
+    case systemSecurity = "system_security"
     case other = "other"
 
     public var id: String { rawValue }
@@ -132,7 +173,14 @@ public enum ToolFilterOption: String, CaseIterable, Codable, Identifiable, Senda
         case .web: return "Web"
         case .mcp: return "MCP"
         case .browser: return "Browser"
+        case .computerUse: return "Computer Use"
+        case .screenCapture: return "Screen Capture"
+        case .clipboard: return "Clipboard"
+        case .automation: return "App Control"
+        case .remote: return "Remote"
         case .subagent: return "Subagent"
+        case .media: return "Media"
+        case .systemSecurity: return "System Security"
         case .other: return "Other"
         }
     }
@@ -145,7 +193,14 @@ public enum ToolFilterOption: String, CaseIterable, Codable, Identifiable, Senda
         case .web: return category == .web
         case .mcp: return category == .mcp
         case .browser: return category == .browser
+        case .computerUse: return category == .computerUse
+        case .screenCapture: return category == .screenCapture
+        case .clipboard: return category == .clipboard
+        case .automation: return category == .automation
+        case .remote: return category == .remote
         case .subagent: return category == .subagent
+        case .media: return category == .media
+        case .systemSecurity: return category == .systemSecurity
         case .other: return category == .other
         }
     }
@@ -180,6 +235,19 @@ public enum StatusFilterOption: String, CaseIterable, Codable, Identifiable, Sen
     }
 }
 
+public struct OSDropAcknowledgeBaseline: Codable, Equatable, Sendable {
+    public var esExtensionPID: Int32?
+    public var esSeqDrops: UInt64
+
+    public init(
+        esExtensionPID: Int32? = nil,
+        esSeqDrops: UInt64 = 0
+    ) {
+        self.esExtensionPID = esExtensionPID
+        self.esSeqDrops = esSeqDrops
+    }
+}
+
 public final class ActivityPreferences: ObservableObject, @unchecked Sendable {
     private enum Keys {
         static let limit = "agentstats.recentLimit"
@@ -194,7 +262,13 @@ public final class ActivityPreferences: ObservableObject, @unchecked Sendable {
         static let statusFilter = "agentstats.statusFilter"
         static let maxPopupHeight = "agentstats.maxPopupHeight"
         static let suspendedHookAgents = "agentstats.suspendedHookAgents"
+        static let disabledHookAgents = "agentstats.disabledHookAgents"
         static let hookCleanupError = "agentstats.hookCleanupError"
+        static let detailedRetentionDays = "agentstats.detailedRetentionDays"
+        static let appearance = "agentstats.appearance"
+        static let hasObservedEndpointSecurity = "agentstats.hasObservedEndpointSecurity"
+        static let hasObservedNetworkFilter = "agentstats.hasObservedNetworkFilter"
+        static let osDropBaseline = "agentstats.osDropAckBaseline"
     }
 
     private let defaults: UserDefaults
@@ -234,6 +308,30 @@ public final class ActivityPreferences: ObservableObject, @unchecked Sendable {
     @Published public var maxPopupHeight: Double {
         didSet { defaults.set(maxPopupHeight, forKey: Keys.maxPopupHeight) }
     }
+    @Published public var detailedRetentionDays: Int {
+        didSet { defaults.set(detailedRetentionDays, forKey: Keys.detailedRetentionDays) }
+    }
+    @Published public var appearance: AppAppearance {
+        didSet { defaults.set(appearance.rawValue, forKey: Keys.appearance) }
+    }
+    public var hasObservedEndpointSecurity: Bool {
+        didSet { defaults.set(hasObservedEndpointSecurity, forKey: Keys.hasObservedEndpointSecurity) }
+    }
+    public var hasObservedNetworkFilter: Bool {
+        didSet { defaults.set(hasObservedNetworkFilter, forKey: Keys.hasObservedNetworkFilter) }
+    }
+    @Published public var osDropAckBaseline: OSDropAcknowledgeBaseline? {
+        didSet {
+            if let osDropAckBaseline, let encoded = try? JSONEncoder().encode(osDropAckBaseline) {
+                defaults.set(encoded, forKey: Keys.osDropBaseline)
+            } else {
+                defaults.removeObject(forKey: Keys.osDropBaseline)
+            }
+        }
+    }
+    /// Per-process delta drop baselines (extension delta counters reset to 0 on each app launch).
+    private var acknowledgedESDeltaDrops: UInt64 = 0
+    private var acknowledgedNEDeltaDrops: UInt64 = 0
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -269,7 +367,8 @@ public final class ActivityPreferences: ObservableObject, @unchecked Sendable {
         }
 
         let storedAgent = defaults.string(forKey: Keys.agentFilter) ?? ""
-        self.agentFilter = AgentFilterOption(rawValue: storedAgent) ?? .all
+        let parsedAgent = AgentFilterOption(rawValue: storedAgent) ?? .all
+        self.agentFilter = parsedAgent == .other ? .all : parsedAgent
 
         let storedTool = defaults.string(forKey: Keys.toolFilter) ?? ""
         self.toolFilter = ToolFilterOption(rawValue: storedTool) ?? .all
@@ -279,6 +378,26 @@ public final class ActivityPreferences: ObservableObject, @unchecked Sendable {
 
         let storedHeight = defaults.double(forKey: Keys.maxPopupHeight)
         self.maxPopupHeight = storedHeight >= 460 ? min(1040, storedHeight) : 760
+
+        let storedRetention = defaults.integer(forKey: Keys.detailedRetentionDays)
+        self.detailedRetentionDays = storedRetention >= 30 ? storedRetention : 30
+
+        let storedAppearance = defaults.string(forKey: Keys.appearance) ?? ""
+        self.appearance = AppAppearance(rawValue: storedAppearance) ?? .system
+        let previouslyObservedBoth = defaults.bool(forKey: "agentstats.hasEnabledOSProtection")
+        self.hasObservedEndpointSecurity = defaults.object(forKey: Keys.hasObservedEndpointSecurity) as? Bool ?? previouslyObservedBoth
+        self.hasObservedNetworkFilter = defaults.object(forKey: Keys.hasObservedNetworkFilter) as? Bool ?? previouslyObservedBoth
+        if let baselineData = defaults.data(forKey: Keys.osDropBaseline),
+           let decoded = try? JSONDecoder().decode(OSDropAcknowledgeBaseline.self, from: baselineData) {
+            self.osDropAckBaseline = decoded
+        } else {
+            self.osDropAckBaseline = nil
+        }
+        defaults.set(hasObservedEndpointSecurity, forKey: Keys.hasObservedEndpointSecurity)
+        defaults.set(hasObservedNetworkFilter, forKey: Keys.hasObservedNetworkFilter)
+        defaults.removeObject(forKey: "agentstats.hasEnabledOSProtection")
+        defaults.removeObject(forKey: "agentstats.usageObservabilityEnabled")
+        defaults.removeObject(forKey: "agentstats.hasSeenOnboardingV030")
     }
 
     public func isVisible(_ field: VisibleEventField) -> Bool {
@@ -299,19 +418,6 @@ public final class ActivityPreferences: ObservableObject, @unchecked Sendable {
         statusFilter = .all
         sortOrder = .newestFirst
         groupBy = .none
-    }
-
-    public func exportPreferencesText() -> String {
-        let fields = VisibleEventField.allCases.filter { visibleFields.contains($0) }.map(\.rawValue).joined(separator: ", ")
-        return """
-        Recent activity limit: \(recentLimit.rawValue)
-        Default sorting: \(sortOrder.label)
-        Group activities by: \(groupBy.label)
-        Display density: \(density.label)
-        Activity graph: \(showActivityGraph ? "Shown" : "Hidden")
-        CPU & RAM: \(showCPURAM ? "Shown" : "Hidden")
-        Visible fields: \(fields)
-        """
     }
 
     // MARK: - Launch at Login
@@ -343,8 +449,62 @@ public final class ActivityPreferences: ObservableObject, @unchecked Sendable {
         (defaults.stringArray(forKey: Keys.suspendedHookAgents) ?? []).compactMap(AgentKind.init(rawValue:))
     }
 
+    public func saveDisabledHookAgents(_ agents: Set<AgentKind>) {
+        let raw = agents.map(\.rawValue).sorted()
+        if raw.isEmpty {
+            defaults.removeObject(forKey: Keys.disabledHookAgents)
+        } else {
+            defaults.set(raw, forKey: Keys.disabledHookAgents)
+        }
+    }
+
+    public var disabledHookAgents: Set<AgentKind> {
+        Set((defaults.stringArray(forKey: Keys.disabledHookAgents) ?? []).compactMap(AgentKind.init(rawValue:)))
+    }
+
     public var hookCleanupError: String? {
         get { defaults.string(forKey: Keys.hookCleanupError) }
         set { defaults.set(newValue, forKey: Keys.hookCleanupError) }
+    }
+
+    public func unacknowledgedOSDropCounts(
+        esExtensionPID: Int32?,
+        esSeqDrops: UInt64,
+        esDeltaDrops: UInt64,
+        neDeltaDrops: UInt64
+    ) -> (seqDrops: UInt64, deltaDrops: UInt64) {
+        let seqBaseline: UInt64 = {
+            guard let baseline = osDropAckBaseline else { return 0 }
+            if let currentPID = esExtensionPID,
+               let ackPID = baseline.esExtensionPID,
+               currentPID != ackPID {
+                return 0
+            }
+            if esSeqDrops < baseline.esSeqDrops {
+                return 0
+            }
+            return baseline.esSeqDrops
+        }()
+        let esDeltaBase = esDeltaDrops >= acknowledgedESDeltaDrops ? acknowledgedESDeltaDrops : 0
+        let neDeltaBase = neDeltaDrops >= acknowledgedNEDeltaDrops ? acknowledgedNEDeltaDrops : 0
+
+        let unackedSeq = esSeqDrops > seqBaseline ? (esSeqDrops - seqBaseline) : 0
+        let unackedESDelta = esDeltaDrops > esDeltaBase ? (esDeltaDrops - esDeltaBase) : 0
+        let unackedNEDelta = neDeltaDrops > neDeltaBase ? (neDeltaDrops - neDeltaBase) : 0
+        return (unackedSeq, unackedESDelta &+ unackedNEDelta)
+    }
+
+    public func acknowledgeOSDropCounts(
+        esExtensionPID: Int32?,
+        esSeqDrops: UInt64,
+        esDeltaDrops: UInt64,
+        neDeltaDrops: UInt64
+    ) {
+        acknowledgedESDeltaDrops = esDeltaDrops
+        acknowledgedNEDeltaDrops = neDeltaDrops
+        osDropAckBaseline = OSDropAcknowledgeBaseline(
+            esExtensionPID: esExtensionPID,
+            esSeqDrops: esSeqDrops
+        )
     }
 }

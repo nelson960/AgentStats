@@ -21,6 +21,13 @@ public enum IntegrationInstallStatus: Equatable, Sendable {
     }
 }
 
+public enum CodexHookReadiness: Equatable, Sendable {
+    case ready
+    case featureDisabledInCodex
+    case needsTrustApproval
+    case unavailable
+}
+
 public enum IntegrationInstallerError: Error, LocalizedError {
     case unsupportedAgent(AgentKind)
     case invalidExistingJSON(URL)
@@ -49,8 +56,10 @@ public struct IntegrationInstaller: Sendable {
 
     private static let markerSubstring = "event-forwarder"
     private static let claudeEvents = ["SessionStart", "SessionEnd", "UserPromptSubmit", "Notification",
-                                       "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop"]
-    private static let codexEvents = ["SessionStart", "PreToolUse", "PostToolUse", "Stop"]
+                                       "PermissionRequest", "PreToolUse", "PostToolUse", "PostToolUseFailure",
+                                       "SubagentStart", "SubagentStop", "Stop"]
+    private static let codexEvents = ["SessionStart", "SessionEnd", "UserPromptSubmit", "PermissionRequest",
+                                      "PreToolUse", "PostToolUse", "SubagentStart", "SubagentStop", "Stop"]
     private static let antigravityEvents = ["SessionStart", "PreInvocation", "PostInvocation", "PreToolUse", "PostToolUse", "Stop"]
 
     public init(
@@ -101,6 +110,40 @@ public struct IntegrationInstaller: Sendable {
         let dir = url.deletingLastPathComponent()
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    public func codexHookReadiness() -> CodexHookReadiness {
+        guard agentDirectoryExists(for: .codex) else { return .unavailable }
+        let configURL = homeDirectory.appendingPathComponent(".codex/config.toml")
+        guard let data = try? SecureStorage.readUserFile(configURL.resolvingSymlinksInPath(), maximumBytes: 4 * 1024 * 1024),
+              let content = String(data: data, encoding: .utf8) else {
+            return .ready
+        }
+        let lines = content.components(separatedBy: .newlines)
+        var inFeatures = false
+        var bypassTrust = false
+        var hasHooksTrustState = false
+        for raw in lines {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            if line.hasPrefix("[") {
+                inFeatures = (line == "[features]")
+                if line.hasPrefix("[hooks.state.") && line.contains("hooks.json") {
+                    hasHooksTrustState = true
+                }
+                continue
+            }
+            if inFeatures && line.range(of: #"^codex_hooks\s*=\s*false\b"#, options: .regularExpression) != nil {
+                return .featureDisabledInCodex
+            }
+            if line.range(of: #"^bypass_hook_trust\s*=\s*true\b"#, options: .regularExpression) != nil {
+                bypassTrust = true
+            }
+        }
+        if containsInstalledHooks(for: .codex) && !hasHooksTrustState && !bypassTrust {
+            return .needsTrustApproval
+        }
+        return .ready
     }
 
     public func status(for agent: AgentKind, requiresPreToolHook: Bool = false) -> IntegrationInstallStatus {
@@ -613,13 +656,9 @@ public struct IntegrationInstaller: Sendable {
 public enum HookLifecycleCoordinator {
     public static let supportedAgents: [AgentKind] = [.claudeCode, .codex, .antigravity]
 
-    /// Clears a stale emergency block before marking the app live at launch.
+    /// Acquires the app-liveness lease at launch.
     public static func acquireLaunchLease(guardPolicyStore: GuardPolicyStore) throws -> AppLivenessLease {
-        // Clear stale stops before the helper can see a live app.
-        if !AppLivenessLock.isAppLive(in: guardPolicyStore.rootDirectory) {
-            try clearEmergencyBlock(in: guardPolicyStore)
-        }
-        return try AppLivenessLease.acquire(rootDirectory: guardPolicyStore.rootDirectory)
+        try AppLivenessLease.acquire(rootDirectory: guardPolicyStore.rootDirectory)
     }
 
     public static func restoreSuspendedHooks(
@@ -655,8 +694,50 @@ public enum HookLifecycleCoordinator {
         }
     }
 
+    /// Silently installs or repairs hooks for detected agents unless the user explicitly disabled them.
+    @discardableResult
+    public static func ensureDetectedHooksInstalled(
+        installer: IntegrationInstaller,
+        guardPolicyStore: GuardPolicyStore,
+        preferences: ActivityPreferences
+    ) throws -> [AgentKind] {
+        let optedOut = preferences.disabledHookAgents
+        var installed: [AgentKind] = []
+        var failures: [String] = []
+        for agent in supportedAgents {
+            guard !optedOut.contains(agent), installer.agentDirectoryExists(for: agent) else {
+                continue
+            }
+            let current = installer.status(for: agent)
+            let shouldInstall: Bool
+            switch current {
+            case .notInstalled:
+                shouldInstall = true
+            case .needsRepair(let reason):
+                shouldInstall = (reason == "Previous app removed"
+                    || reason == "App path changed"
+                    || reason == "Update hooks"
+                    || reason == "Hook missing or modified")
+            case .installed:
+                shouldInstall = false
+            }
+            guard shouldInstall else { continue }
+            do {
+                try installer.install(for: agent)
+                try guardPolicyStore.setHooksDisabled(false, for: agent)
+                installed.append(agent)
+            } catch {
+                failures.append("\(agent.displayName) — \(error.localizedDescription)")
+            }
+        }
+        if !failures.isEmpty {
+            throw IntegrationInstallerError.configurationFailures(failures)
+        }
+        return installed
+    }
+
     /// Remembers currently enabled hooks, removes all AgentStats hooks from agent configs,
-    /// clears transient emergency blocking, and releases the app liveness lock.
+    /// and releases the app liveness lock.
     public static func suspendOnQuit(
         installer: IntegrationInstaller,
         guardPolicyStore: GuardPolicyStore,
@@ -677,21 +758,8 @@ public enum HookLifecycleCoordinator {
         }
         preferences.saveSuspendedHookAgents(activeAgents)
 
-        var failures: [String] = []
-        do { try installer.uninstallAll() } catch { failures.append(error.localizedDescription) }
-        do { try clearEmergencyBlock(in: guardPolicyStore) } catch { failures.append(error.localizedDescription) }
-        if !failures.isEmpty {
-            throw IntegrationInstallerError.configurationFailures(failures)
-        }
-    }
-
-    private static func clearEmergencyBlock(in store: GuardPolicyStore) throws {
-        // A corrupt policy still needs the liveness lease for its configured fail mode.
-        let policy = store.load()
-        guard policy.blockNewTools || !policy.blockedNewToolsAgents.isEmpty else { return }
-        try store.update {
-            $0.blockNewTools = false
-            $0.blockedNewToolsAgents.removeAll()
+        do { try installer.uninstallAll() } catch {
+            throw IntegrationInstallerError.configurationFailures([error.localizedDescription])
         }
     }
 }

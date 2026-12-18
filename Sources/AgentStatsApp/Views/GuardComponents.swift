@@ -72,12 +72,19 @@ struct GuardSearchField: View {
 struct GuardScopeControls: View {
     @Binding var agent: AgentKind?
     @Binding var timeRange: InspectorTimeRange
+    var enabledAgents: [AgentKind] = [.claudeCode, .codex, .antigravity]
 
     var body: some View {
         Picker("Agent", selection: $agent) {
             Text("All agents").tag(AgentKind?.none)
-            ForEach([AgentKind.claudeCode, .codex, .antigravity, .other]) { agent in
+            ForEach(enabledAgents) { agent in
                 Text(agent.displayName).tag(Optional(agent))
+            }
+            if let agent, !enabledAgents.contains(agent) { Text(agent.displayName + " · OS blocks").tag(Optional(agent)) }
+        }
+        .onChange(of: enabledAgents) { _, next in
+            if let current = agent, !next.contains(current) {
+                agent = nil
             }
         }
         Picker("Time range", selection: $timeRange) {
@@ -160,7 +167,7 @@ struct GuardInspector<Content: View, Actions: View>: View {
                 .padding(.horizontal, 14)
                 .frame(height: 40)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(.background)
     }
 }
 

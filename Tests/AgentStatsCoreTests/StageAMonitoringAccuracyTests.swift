@@ -108,7 +108,7 @@ final class StageAMonitoringAccuracyTests: XCTestCase {
         XCTAssertEqual(r1[.codex]?.first(where: { $0.remotePort == 443 })?.direction, .outbound)
         let correlator = ActivityCorrelator()
         var policy = GuardPolicySnapshot.defaultPolicy()
-        policy.mode = .warn
+        policy.mode = .protect
         let first = correlator.processNewPublicSocket(pubConn, agent: .codex, policy: policy)
         XCTAssertEqual(first.incidentsToPersist.filter { $0.ruleID == "new-public-endpoint" }.count, 1)
 

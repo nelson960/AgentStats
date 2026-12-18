@@ -280,14 +280,15 @@ final class ReleaseHardeningTests: XCTestCase {
         }
         let policy = GuardPolicyStore(rootDirectory: root)
         XCTAssertEqual(try policy.loadValidated().trustedDestinations.count, 12)
-        try policy.update { $0.blockedNewToolsAgents = [.codex] }
+        try policy.update { $0.mode = .protect; $0.protectionFailMode = .failClosed }
         try Data("{".utf8).write(to: SecureStorage.guardConfigURL(root: root))
         let payload = Data(#"{"session_id":"test","tool_name":"Read","tool_input":{"file_path":"/tmp/synthetic-fixture"}}"#.utf8)
         func check(_ agent: AgentKind) -> HarnessResponseAction {
             HookGuardEvaluator.evaluateHook(agent: agent, hookEventHint: "PreToolUse", rawStdinData: payload,
                 guardRootDirectory: root, requireLiveApp: false).responseAction
         }
-        guard case .deny(_, "guard-policy-corrupt") = check(.codex) else { return XCTFail("Expected scoped fail-closed fallback") }
+        guard case .deny(_, "guard-policy-corrupt") = check(.codex) else { return XCTFail("Expected fail-closed fallback") }
+        try FileManager.default.removeItem(at: SecureStorage.guardProtectMarkerURL(root: root))
         XCTAssertEqual(check(.claudeCode), .passThrough)
     }
 

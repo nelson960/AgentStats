@@ -26,6 +26,12 @@ public struct AntigravityAdapter: AgentAdapter {
 
         let phase = mapPhase(hookEvent)
         guard phase != .unknown else { return nil }
+        let turnID = AdapterHelpers.stringValue(json, keys: ["turn_id", "turnId"])
+        let invocationID = AdapterHelpers.stringValue(json, keys: ["invocation_id", "invocationId", "response_id", "responseId"])
+        let parentSessionID = AdapterHelpers.stringValue(json, keys: ["parent_conversation_id", "parentConversationId", "parent_session_id", "parentSessionId"])
+        let agentNameTag = AdapterHelpers.stringValue(json, keys: ["agent_name", "agentName"])
+        let isSubagent = AdapterHelpers.boolValue(json, keys: ["is_subagent", "isSubagent"]) || parentSessionID != nil || agentNameTag != nil
+        let surface: SessionSurface = isSubagent ? .subagent : .desktop
 
         if phase == .sessionStart || phase == .sessionEnd || phase == .stop {
             return HookEnvelope(
@@ -36,6 +42,11 @@ public struct AntigravityAdapter: AgentAdapter {
                 sessionID: sessionID,
                 model: phase == .sessionStart
                     ? ReportedModel(AdapterHelpers.stringValue(json, keys: ["modelName", "model_name"])) : nil,
+                turnID: turnID,
+                invocationID: invocationID,
+                parentSessionID: parentSessionID,
+                surface: surface,
+                isSubagent: isSubagent ? true : nil,
                 workingDirectory: cwd,
                 source: .harnessHook,
                 sourceDetail: "Session lifecycle",
@@ -44,9 +55,10 @@ public struct AntigravityAdapter: AgentAdapter {
         }
 
         if phase == .invocationStart || phase == .invocationEnd {
-            let invocationNum = AdapterHelpers.intValue(json, keys: ["invocationNum", "invocation_num"])
+            let invocationNum = AdapterHelpers.intValue(json, keys: ["invocationNum", "invocation_num", "step_index", "stepIndex"])
             let modelName = AdapterHelpers.stringValue(json, keys: ["modelName", "model_name"])
             let turnSummary = invocationNum.map { "Turn #\($0)" } ?? "Chat turn"
+            let resolvedInvID = invocationID ?? invocationNum.map { "step-\($0)" }
             return HookEnvelope(
                 receivedAt: receivedAt,
                 agent: .antigravity,
@@ -59,6 +71,11 @@ public struct AntigravityAdapter: AgentAdapter {
                 completedTitle: "Agent interaction",
                 summary: turnSummary,
                 model: ReportedModel(modelName),
+                turnID: turnID,
+                invocationID: resolvedInvID,
+                parentSessionID: parentSessionID,
+                surface: surface,
+                isSubagent: isSubagent ? true : nil,
                 argumentsSummary: modelName,
                 workingDirectory: cwd,
                 source: .harnessHook,
@@ -102,6 +119,11 @@ public struct AntigravityAdapter: AgentAdapter {
             activeTitle: summaryInfo.activeTitle,
             completedTitle: summaryInfo.completedTitle,
             summary: summaryInfo.summary,
+            turnID: turnID,
+            invocationID: invocationID,
+            parentSessionID: parentSessionID,
+            surface: surface,
+            isSubagent: isSubagent ? true : nil,
             argumentsSummary: summaryInfo.argumentsSummary,
             workingDirectory: cwd,
             exitCode: exitCode,

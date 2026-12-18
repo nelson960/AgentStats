@@ -34,6 +34,13 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
     public let summary: String
     public let model: ReportedModel?
     public let turnID: String?
+    public let invocationID: String?
+    public let parentSessionID: String?
+    public let forkedFromSessionID: String?
+    public let surface: SessionSurface?
+    public let isSubagent: Bool?
+    public let sandboxPolicy: String?
+    public let approvalMode: String?
     public let reportedDuration: TimeInterval?
     public let argumentsSummary: String?
     public let workingDirectory: String?
@@ -69,6 +76,13 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
         summary: String = "",
         model: ReportedModel? = nil,
         turnID: String? = nil,
+        invocationID: String? = nil,
+        parentSessionID: String? = nil,
+        forkedFromSessionID: String? = nil,
+        surface: SessionSurface? = nil,
+        isSubagent: Bool? = nil,
+        sandboxPolicy: String? = nil,
+        approvalMode: String? = nil,
         reportedDuration: TimeInterval? = nil,
         argumentsSummary: String? = nil,
         workingDirectory: String? = nil,
@@ -103,6 +117,13 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
         self.summary = summary
         self.model = model
         self.turnID = turnID
+        self.invocationID = invocationID
+        self.parentSessionID = parentSessionID
+        self.forkedFromSessionID = forkedFromSessionID
+        self.surface = surface
+        self.isSubagent = isSubagent
+        self.sandboxPolicy = sandboxPolicy
+        self.approvalMode = approvalMode
         self.reportedDuration = reportedDuration
         self.argumentsSummary = argumentsSummary
         self.workingDirectory = workingDirectory
@@ -120,5 +141,100 @@ public struct HookEnvelope: Codable, Equatable, Sendable {
         self.securityIncidentID = securityIncidentID
         self.hookIncident = hookIncident
         self.ingestedAt = ingestedAt
+    }
+
+    public func withSecurityAnnotation(
+        denialReason: String?,
+        isDenied: Bool,
+        incident: SecurityIncident
+    ) -> HookEnvelope {
+        HookEnvelope(
+            version: version,
+            id: id,
+            receivedAt: receivedAt,
+            agent: agent,
+            agentName: agentName,
+            hookEvent: hookEvent,
+            phase: phase,
+            sessionID: sessionID,
+            toolCallID: toolCallID,
+            toolName: toolName,
+            category: category,
+            activeTitle: activeTitle,
+            completedTitle: completedTitle,
+            summary: summary,
+            model: model,
+            turnID: turnID,
+            invocationID: invocationID,
+            parentSessionID: parentSessionID,
+            forkedFromSessionID: forkedFromSessionID,
+            surface: surface,
+            isSubagent: isSubagent,
+            sandboxPolicy: sandboxPolicy,
+            approvalMode: approvalMode,
+            reportedDuration: reportedDuration,
+            argumentsSummary: argumentsSummary,
+            workingDirectory: workingDirectory,
+            exitCode: exitCode,
+            errorMessage: denialReason ?? errorMessage,
+            isInterrupt: isDenied || isInterrupt,
+            source: source,
+            sourceDetail: sourceDetail,
+            processID: processID,
+            fileOperations: fileOperations,
+            formattedCommand: formattedCommand,
+            reportedHostname: reportedHostname,
+            securityBlocked: isDenied,
+            securityRuleID: incident.ruleID,
+            securityIncidentID: incident.incidentID,
+            hookIncident: incident,
+            ingestedAt: ingestedAt
+        )
+    }
+
+    public func withObservedProcess(_ processID: Int32?) -> HookEnvelope {
+        guard let processID, processID > 0, self.processID == nil else { return self }
+        return HookEnvelope(
+            version: version,
+            id: id,
+            receivedAt: receivedAt,
+            agent: agent,
+            agentName: agentName,
+            hookEvent: hookEvent,
+            phase: phase,
+            sessionID: sessionID,
+            toolCallID: toolCallID,
+            toolName: toolName,
+            category: category,
+            activeTitle: activeTitle,
+            completedTitle: completedTitle,
+            summary: summary,
+            model: model,
+            turnID: turnID,
+            invocationID: invocationID,
+            parentSessionID: parentSessionID,
+            forkedFromSessionID: forkedFromSessionID,
+            surface: surface,
+            isSubagent: isSubagent,
+            sandboxPolicy: sandboxPolicy,
+            approvalMode: approvalMode,
+            reportedDuration: reportedDuration,
+            argumentsSummary: argumentsSummary,
+            workingDirectory: workingDirectory,
+            exitCode: exitCode,
+            errorMessage: errorMessage,
+            isInterrupt: isInterrupt,
+            source: source,
+            sourceDetail: sourceDetail,
+            processID: processID,
+            fileOperations: fileOperations,
+            formattedCommand: formattedCommand,
+            reportedHostname: reportedHostname,
+            securityBlocked: securityBlocked,
+            securityRuleID: securityRuleID,
+            securityIncidentID: securityIncidentID,
+            hookIncident: hookIncident,
+            ingestedAt: ingestedAt
+        )
     }
 }

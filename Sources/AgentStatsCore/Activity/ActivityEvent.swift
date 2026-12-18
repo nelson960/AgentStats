@@ -79,6 +79,53 @@ public struct ActivityResourceRecord: Codable, Equatable, Sendable, Identifiable
     }
 }
 
+public enum OperationVerificationState: String, Codable, Equatable, Sendable {
+    case reportedOnly = "reported_only"
+    case osObserved = "os_observed"
+    case corroborated = "corroborated"
+    case inferred = "inferred"
+
+    public var displayName: String {
+        switch self {
+        case .reportedOnly: return "Agent reported"
+        case .osObserved: return "OS observed"
+        case .corroborated: return "Corroborated (Hook + OS)"
+        case .inferred: return "Inferred"
+        }
+    }
+
+    var rank: Int {
+        switch self {
+        case .corroborated: return 4
+        case .osObserved: return 3
+        case .reportedOnly: return 2
+        case .inferred: return 1
+        }
+    }
+}
+
+public enum AttributionConfidence: String, Codable, Equatable, Sendable {
+    case exactLineage = "exact_lineage"
+    case seededTree = "seeded_tree"
+    case anchoredByPID = "anchored_by_pid"
+    case anchoredByWorkspace = "anchored_by_workspace"
+    case singleActiveSession = "single_active_session"
+    case bundleAmbiguous = "bundle_ambiguous"
+    case ambiguousAgentPool = "ambiguous_agent_pool"
+
+    public var displayName: String {
+        switch self {
+        case .exactLineage: return "Exact process lineage"
+        case .seededTree: return "Seeded process tree"
+        case .anchoredByPID: return "PID-anchored session"
+        case .anchoredByWorkspace: return "Workspace-matched"
+        case .singleActiveSession: return "Single active session"
+        case .bundleAmbiguous: return "Shared app host"
+        case .ambiguousAgentPool: return "Unattributed (multiple sessions)"
+        }
+    }
+}
+
 public struct ActivityHistoryItem: Codable, Equatable, Sendable, Identifiable {
     public let id: String
     public let idempotencyKey: String
@@ -88,6 +135,10 @@ public struct ActivityHistoryItem: Codable, Equatable, Sendable, Identifiable {
     public var duration: Double?
     public let agent: AgentKind
     public let sessionID: String
+    public let turnID: String?
+    public let invocationID: String?
+    public let parentSessionID: String?
+    public let surface: SessionSurface?
     public let workingDirectory: String?
     public let category: ToolCategory
     public let toolName: String
@@ -110,6 +161,12 @@ public struct ActivityHistoryItem: Codable, Equatable, Sendable, Identifiable {
     public let exitCode: Int?
     public let errorMessage: String?
     public let processID: Int32?
+    public var verificationState: OperationVerificationState?
+    public var agentConfidence: AttributionConfidence?
+    public var sessionConfidence: AttributionConfidence?
+    public var parentToolCallID: String?
+    public var supportingObservationCount: Int
+    public var observedByteCount: UInt64?
 
     public init(
         id: String,
@@ -120,6 +177,10 @@ public struct ActivityHistoryItem: Codable, Equatable, Sendable, Identifiable {
         duration: Double? = nil,
         agent: AgentKind,
         sessionID: String,
+        turnID: String? = nil,
+        invocationID: String? = nil,
+        parentSessionID: String? = nil,
+        surface: SessionSurface? = nil,
         workingDirectory: String? = nil,
         category: ToolCategory,
         toolName: String,
@@ -141,7 +202,13 @@ public struct ActivityHistoryItem: Codable, Equatable, Sendable, Identifiable {
         mcpTool: String? = nil,
         exitCode: Int? = nil,
         errorMessage: String? = nil,
-        processID: Int32? = nil
+        processID: Int32? = nil,
+        verificationState: OperationVerificationState? = nil,
+        agentConfidence: AttributionConfidence? = nil,
+        sessionConfidence: AttributionConfidence? = nil,
+        parentToolCallID: String? = nil,
+        supportingObservationCount: Int = 0,
+        observedByteCount: UInt64? = nil
     ) {
         self.id = id
         self.idempotencyKey = idempotencyKey
@@ -151,6 +218,10 @@ public struct ActivityHistoryItem: Codable, Equatable, Sendable, Identifiable {
         self.duration = duration
         self.agent = agent
         self.sessionID = sessionID
+        self.turnID = turnID
+        self.invocationID = invocationID
+        self.parentSessionID = parentSessionID
+        self.surface = surface
         self.workingDirectory = workingDirectory
         self.category = category
         self.toolName = toolName
@@ -173,6 +244,12 @@ public struct ActivityHistoryItem: Codable, Equatable, Sendable, Identifiable {
         self.exitCode = exitCode
         self.errorMessage = errorMessage
         self.processID = processID
+        self.verificationState = verificationState
+        self.agentConfidence = agentConfidence
+        self.sessionConfidence = sessionConfidence
+        self.parentToolCallID = parentToolCallID
+        self.supportingObservationCount = supportingObservationCount
+        self.observedByteCount = observedByteCount
     }
 
     public var resources: [ActivityResourceRecord] {
@@ -209,6 +286,10 @@ public struct ActivityHistoryItem: Codable, Equatable, Sendable, Identifiable {
         return list
     }
 
+    public var filePathsSearchText: String {
+        fileOperations.map(\.path).joined(separator: " ")
+    }
+
     public static func fromToolEvent(
         _ event: ToolEvent,
         isBlocked: Bool? = nil,
@@ -227,7 +308,10 @@ public struct ActivityHistoryItem: Codable, Equatable, Sendable, Identifiable {
         }()
 
         let exec = event.formattedCommand?.executable
-        let mcp = event.category == .mcp ? event.summary : nil
+        let lowerTool = event.toolName.lowercased()
+        let mcp = (event.category == .mcp || lowerTool.hasPrefix("mcp__") || lowerTool == "call_mcp_tool")
+            ? event.summary
+            : nil
         let resolvedBlocked = isBlocked ?? event.securityBlocked
         let resolvedRuleID = ruleID ?? event.securityRuleID
         let resolvedIncidentID = incidentID ?? event.securityIncidentID
@@ -241,6 +325,10 @@ public struct ActivityHistoryItem: Codable, Equatable, Sendable, Identifiable {
             duration: event.duration,
             agent: event.agent,
             sessionID: event.sessionID,
+            turnID: event.turnID,
+            invocationID: event.invocationID,
+            parentSessionID: event.parentSessionID,
+            surface: event.surface,
             workingDirectory: event.workingDirectory,
             category: event.category,
             toolName: event.toolName,
@@ -260,12 +348,23 @@ public struct ActivityHistoryItem: Codable, Equatable, Sendable, Identifiable {
             mcpTool: mcp,
             exitCode: event.exitCode,
             errorMessage: event.errorMessage,
-            processID: event.processID
+            processID: event.processID,
+            verificationState: event.verificationState ?? (event.source == .processObservation ? .osObserved : .reportedOnly),
+            agentConfidence: event.agentConfidence,
+            sessionConfidence: event.sessionConfidence,
+            supportingObservationCount: event.supportingObservationCount
         )
     }
 
-    static func toolKey(agent: AgentKind, sessionID: String, callID: String) -> String {
+    public static func toolKey(agent: AgentKind, sessionID: String, callID: String) -> String {
         "tool|\(agent.rawValue)|\(sessionID)|\(callID)"
+    }
+
+    public var resolvedToolCallID: String? {
+        let prefix = "tool|\(agent.rawValue)|\(sessionID)|"
+        guard idempotencyKey.hasPrefix(prefix) else { return nil }
+        let suffix = String(idempotencyKey.dropFirst(prefix.count))
+        return suffix.isEmpty ? nil : suffix
     }
 }
 

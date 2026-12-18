@@ -2,6 +2,39 @@ import XCTest
 @testable import AgentStatsCore
 
 final class EventStoreTests: XCTestCase {
+    func testUnconfirmedIdleSessionsExpireWhileLiveWorkAndVerifiedSessionsRemain() async throws {
+        let store = EventStore()
+        let start = Date()
+        for (agent, session) in [(AgentKind.codex, "empty-1"), (.codex, "empty-2"),
+                                 (.antigravity, "idle-ag"), (.claudeCode, "verified"), (.claudeCode, "closed")] {
+            await store.ingest(HookEnvelope(receivedAt: start, agent: agent, hookEvent: "SessionStart",
+                                            phase: .sessionStart, sessionID: session), now: start)
+        }
+        await store.ingest(HookEnvelope(receivedAt: start, agent: .codex, hookEvent: "TurnStart",
+                                        phase: .invocationStart, sessionID: "working"), now: start)
+        let grace = start.addingTimeInterval(60)
+        _ = await store.reconcileSessionStates(inactiveAgents: [], liveClaudeSessionIDs: ["verified", "closed"], now: grace)
+        let recent = await store.snapshot(now: grace)
+        XCTAssertEqual(recent.sessionsByAgent[.codex]?.filter { $0.lifecycleState.isOpen }.count, 3)
+        XCTAssertEqual(recent.sessionsByAgent[.codex]?.filter { $0.lifecycleState.isInProgress }.map(\.sessionID), ["working"])
+
+        let expired = start.addingTimeInterval(121)
+        let changed = await store.reconcileSessionStates(inactiveAgents: [], liveClaudeSessionIDs: ["verified"], now: expired)
+        XCTAssertEqual(Set(changed.map(\.sessionID)), ["empty-1", "empty-2", "idle-ag", "closed"])
+        XCTAssertTrue(changed.allSatisfy { $0.lifecycleState == .historical })
+        let snapshot = await store.snapshot(now: expired)
+        XCTAssertEqual(snapshot.activeSessionIDsByAgent[.codex], ["working"])
+        XCTAssertEqual(snapshot.sessionsByAgent[.claudeCode]?.first { $0.sessionID == "verified" }?.lifecycleState, .idle)
+        XCTAssertEqual(snapshot.sessionsByAgent[.codex]?.count, 3)
+        XCTAssertEqual(snapshot.sessionsByAgent[.codex]?.first { $0.sessionID == "empty-1" }?.directTokens, nil)
+
+        await store.ingest(HookEnvelope(receivedAt: expired, agent: .codex, hookEvent: "TurnStart",
+                                        phase: .invocationStart, sessionID: "empty-1"), now: expired)
+        let resumed = await store.snapshot(now: expired)
+        XCTAssertEqual(resumed.sessionsByAgent[.codex]?.first { $0.sessionID == "empty-1" }?.lifecycleState, .working)
+        XCTAssertEqual(resumed.activeSessionIDsByAgent[.codex], ["working", "empty-1"])
+    }
+
     func testLateCodexBackfillKeepsNewerEventsInRecentActivity() async {
         let store = EventStore(maxRecentEvents: 3)
         let now = Date()
@@ -382,12 +415,12 @@ final class EventStoreTests: XCTestCase {
         await signal(.invocationStart, session: "two", seconds: 2)
         let simultaneous = await count(2)
         XCTAssertEqual(simultaneous, 2)
-        await signal(.toolComplete, tool: "first", seconds: 175)
-        await store.expireRunningCalls(now: base.addingTimeInterval(185))
-        let turnAfterTool = await count(185)
+        await signal(.toolComplete, tool: "first", seconds: 595)
+        await store.expireRunningCalls(now: base.addingTimeInterval(605))
+        let turnAfterTool = await count(605)
         XCTAssertEqual(turnAfterTool, 1)
-        await signal(.invocationEnd, seconds: 186)
-        let finished = await count(186)
+        await signal(.invocationEnd, seconds: 606)
+        let finished = await count(606)
         XCTAssertEqual(finished, 0)
     }
 

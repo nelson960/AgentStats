@@ -13,12 +13,25 @@ public struct CodexAdapter: AgentAdapter {
         let hookEvent = hookEventHint ?? AdapterHelpers.stringValue(json, keys: ["hook_event_name", "hookEventName", "event"])
             ?? ""
         let sessionID = AdapterHelpers.stringValue(json, keys: ["session_id", "sessionId", "thread_id"]) ?? "codex-default"
-        let cwd = AdapterHelpers.stringValue(json, keys: ["cwd", "working_directory"])
+        let cwd = AdapterHelpers.normalizePath(AdapterHelpers.stringValue(json, keys: ["cwd", "working_directory"]))
         let callID = AdapterHelpers.stringValue(json, keys: ["tool_use_id", "call_id", "tool_call_id"])
         let pid = AdapterHelpers.intValue(json, keys: ["pid"]).flatMap { Int32(exactly: $0) }
 
         let phase = mapPhase(hookEvent)
         guard phase != .unknown else { return nil }
+        let turnID = AdapterHelpers.stringValue(json, keys: ["turn_id", "turnId"])
+        let parentThreadID = AdapterHelpers.stringValue(json, keys: ["parent_thread_id", "parentThreadId"])
+        let forkedFromID = AdapterHelpers.stringValue(json, keys: ["forked_from_id", "forkedFromId"])
+        let primarySurface = SessionSurface.fromRawMetadata(
+            AdapterHelpers.stringValue(json, keys: ["source"]),
+            isSubagent: parentThreadID != nil
+        )
+        let surface = primarySurface != .unknown ? primarySurface : SessionSurface.fromRawMetadata(
+            AdapterHelpers.stringValue(json, keys: ["originator"]),
+            isSubagent: parentThreadID != nil
+        )
+        let sandboxPolicy = AdapterHelpers.stringValue(json, keys: ["sandbox_policy", "sandboxPolicy"])
+        let approvalMode = AdapterHelpers.stringValue(json, keys: ["approval_mode", "approval_policy", "approvalMode"])
 
         if phase == .sessionStart || phase == .sessionEnd || phase == .stop {
             return HookEnvelope(
@@ -27,9 +40,94 @@ public struct CodexAdapter: AgentAdapter {
                 hookEvent: hookEvent,
                 phase: phase,
                 sessionID: sessionID,
+                turnID: turnID,
+                parentSessionID: parentThreadID,
+                forkedFromSessionID: forkedFromID,
+                surface: surface == .unknown ? .cli : surface,
+                isSubagent: parentThreadID != nil ? true : nil,
+                sandboxPolicy: sandboxPolicy,
+                approvalMode: approvalMode,
                 workingDirectory: cwd,
                 source: .harnessHook,
                 sourceDetail: "Session lifecycle",
+                processID: pid
+            )
+        }
+
+        if phase == .invocationStart || phase == .invocationEnd {
+            return HookEnvelope(
+                receivedAt: receivedAt,
+                agent: .codex,
+                hookEvent: hookEvent,
+                phase: phase,
+                sessionID: sessionID,
+                toolName: "model_invocation",
+                category: .other,
+                activeTitle: "Generating response",
+                completedTitle: "Agent interaction",
+                summary: "Chat turn",
+                turnID: turnID,
+                parentSessionID: parentThreadID,
+                forkedFromSessionID: forkedFromID,
+                surface: surface == .unknown ? .cli : surface,
+                isSubagent: parentThreadID != nil ? true : nil,
+                sandboxPolicy: sandboxPolicy,
+                approvalMode: approvalMode,
+                workingDirectory: cwd,
+                source: .harnessHook,
+                sourceDetail: "Model turn (metadata only)",
+                processID: pid
+            )
+        }
+
+        if phase == .waitingForPermission {
+            let reqTool = AdapterHelpers.stringValue(json, keys: ["tool_name", "toolName", "tool"])
+            return HookEnvelope(
+                receivedAt: receivedAt,
+                agent: .codex,
+                hookEvent: hookEvent,
+                phase: .waitingForPermission,
+                sessionID: sessionID,
+                toolCallID: callID,
+                toolName: reqTool ?? "permission_request",
+                category: .other,
+                activeTitle: "Waiting for permission",
+                completedTitle: "Permission granted",
+                summary: reqTool.map { "Approval requested (\($0))" } ?? "Approval requested",
+                workingDirectory: cwd,
+                source: .harnessHook,
+                sourceDetail: "Permission request",
+                processID: pid
+            )
+        }
+
+        let lowerHook = hookEvent.lowercased()
+        if lowerHook == "subagentstart" || lowerHook == "subagent_start"
+            || lowerHook == "subagentstop" || lowerHook == "subagent_stop"
+        {
+            let subID = AdapterHelpers.stringValue(json, keys: ["agent_id", "agentId"])
+            let subType = AdapterHelpers.stringValue(json, keys: ["agent_type", "agentType", "subagent_type", "subagentType"])
+            return HookEnvelope(
+                receivedAt: receivedAt,
+                agent: .codex,
+                hookEvent: hookEvent,
+                phase: phase,
+                sessionID: sessionID,
+                toolCallID: callID ?? subID.map { "subagent-\($0)" },
+                toolName: subType ?? "Subagent",
+                category: .subagent,
+                activeTitle: "Running subagent",
+                completedTitle: "Subagent finished",
+                summary: subType ?? subID ?? "Subagent worker",
+                turnID: turnID,
+                parentSessionID: parentThreadID ?? sessionID,
+                surface: .subagent,
+                isSubagent: true,
+                sandboxPolicy: sandboxPolicy,
+                approvalMode: approvalMode,
+                workingDirectory: cwd,
+                source: .harnessHook,
+                sourceDetail: "Subagent lifecycle hook",
                 processID: pid
             )
         }
@@ -65,6 +163,13 @@ public struct CodexAdapter: AgentAdapter {
             activeTitle: summaryInfo.activeTitle,
             completedTitle: summaryInfo.completedTitle,
             summary: summaryInfo.summary,
+            turnID: turnID,
+            parentSessionID: parentThreadID,
+            forkedFromSessionID: forkedFromID,
+            surface: surface == .unknown ? nil : surface,
+            isSubagent: parentThreadID != nil ? true : nil,
+            sandboxPolicy: sandboxPolicy,
+            approvalMode: approvalMode,
             argumentsSummary: summaryInfo.argumentsSummary,
             workingDirectory: cwd,
             exitCode: exitCode,
@@ -82,10 +187,16 @@ public struct CodexAdapter: AgentAdapter {
     public struct SessionLogContext: Sendable {
         public var sessionID: String
         public var cwd: String?
-        var modelProvider: String?
-        var isAuxiliary = false
-        var turnID: String?
-        var turnModel: ReportedModel?
+        public var modelProvider: String?
+        public var isAuxiliary = false
+        public var parentSessionID: String?
+        public var forkedFromSessionID: String?
+        public var surface: SessionSurface = .unknown
+        public var sandboxPolicy: String?
+        public var approvalMode: String?
+        public var turnID: String?
+        public var turnStartedAt: Date?
+        public var turnModel: ReportedModel?
         var codeModeWrappers: Set<String> = []
         public var lastToolsByCallID: [String: String] = [:]
         public var lastSummaryByCallID: [String: ActivitySummary] = [:]
@@ -131,16 +242,32 @@ public struct CodexAdapter: AgentAdapter {
         let timestamp = AdapterHelpers.parseISO8601(AdapterHelpers.stringValue(json, keys: ["timestamp", "created_at"])) ?? Date()
         let entryType = (AdapterHelpers.stringValue(json, keys: ["type"]) ?? "").lowercased()
         let sessionID = AdapterHelpers.stringValue(json, keys: ["session_id", "thread_id"]) ?? context.sessionID
-        let cwd = AdapterHelpers.stringValue(json, keys: ["cwd"]) ?? context.cwd
+        let cwd = AdapterHelpers.normalizePath(AdapterHelpers.stringValue(json, keys: ["cwd"])) ?? context.cwd
 
         if entryType == "session_meta" {
             let payload = AdapterHelpers.dictValue(json, keys: ["payload"])
             context.modelProvider = AdapterHelpers.stringValue(payload, keys: ["model_provider"])
-            context.isAuxiliary = AdapterHelpers.dictValue(payload, keys: ["source"])["subagent"] != nil
+            let sourceDict = AdapterHelpers.dictValue(payload, keys: ["source"])
+            let subagentDict = AdapterHelpers.dictValue(sourceDict, keys: ["subagent"])
+            let threadSpawn = AdapterHelpers.dictValue(subagentDict, keys: ["thread_spawn"])
+            let sourceStr = AdapterHelpers.stringValue(payload, keys: ["source"])
+            let originator = AdapterHelpers.stringValue(payload, keys: ["originator"])
+            context.parentSessionID = AdapterHelpers.stringValue(payload, keys: ["parent_thread_id", "parentThreadId"])
+                ?? AdapterHelpers.stringValue(threadSpawn, keys: ["parent_thread_id", "parentThreadId"])
+            context.forkedFromSessionID = AdapterHelpers.stringValue(payload, keys: ["forked_from_id", "forkedFromId"])
+            let isSubagentSource = sourceDict["subagent"] != nil || sourceStr?.lowercased() == "subagent" || context.parentSessionID != nil
+            let isReviewSource = sourceStr?.lowercased() == "guardian_review" || sourceDict["guardian_review"] != nil
+            context.isAuxiliary = isSubagentSource || isReviewSource
+            let primarySurface = SessionSurface.fromRawMetadata(sourceStr)
+            context.surface = isSubagentSource ? .subagent
+                : isReviewSource ? .guardian
+                : (primarySurface != .unknown ? primarySurface : SessionSurface.fromRawMetadata(originator))
+            context.sandboxPolicy = Self.extractSandboxLabel(from: payload["sandbox_policy"])
+            context.approvalMode = AdapterHelpers.stringValue(payload, keys: ["approval_mode", "approval_policy"])
             if let metaID = AdapterHelpers.stringValue(payload, keys: ["id", "session_id", "thread_id"]) {
                 context.sessionID = metaID
             }
-            if let metaCWD = AdapterHelpers.stringValue(payload, keys: ["cwd"]) {
+            if let metaCWD = AdapterHelpers.normalizePath(AdapterHelpers.stringValue(payload, keys: ["cwd"])) {
                 context.cwd = metaCWD
             }
             return .envelope(
@@ -150,6 +277,12 @@ public struct CodexAdapter: AgentAdapter {
                     hookEvent: "session_meta",
                     phase: .sessionStart,
                     sessionID: context.sessionID,
+                    parentSessionID: context.parentSessionID,
+                    forkedFromSessionID: context.forkedFromSessionID,
+                    surface: context.surface,
+                    isSubagent: isSubagentSource ? true : nil,
+                    sandboxPolicy: context.sandboxPolicy,
+                    approvalMode: context.approvalMode,
                     workingDirectory: context.cwd,
                     source: .sessionLog,
                     sourceDetail: "Session metadata"
@@ -159,10 +292,17 @@ public struct CodexAdapter: AgentAdapter {
 
         if entryType == "turn_context" {
             let payload = AdapterHelpers.dictValue(json, keys: ["payload"])
-            if let nextCWD = AdapterHelpers.stringValue(payload, keys: ["cwd"]) {
+            if let nextCWD = AdapterHelpers.normalizePath(AdapterHelpers.stringValue(payload, keys: ["cwd"])) {
                 context.cwd = nextCWD
             }
+            if let policy = Self.extractSandboxLabel(from: payload["sandbox_policy"]) {
+                context.sandboxPolicy = policy
+            }
+            if let approval = AdapterHelpers.stringValue(payload, keys: ["approval_policy", "approval_mode"]) {
+                context.approvalMode = approval
+            }
             context.turnID = AdapterHelpers.stringValue(payload, keys: ["turn_id"])
+            context.turnStartedAt = timestamp
             context.turnModel = ReportedModel(
                 AdapterHelpers.stringValue(payload, keys: ["model"]),
                 provider: AdapterHelpers.stringValue(payload, keys: ["model_provider"]) ?? context.modelProvider,
@@ -173,6 +313,8 @@ public struct CodexAdapter: AgentAdapter {
             return .envelope(HookEnvelope(
                 receivedAt: timestamp, agent: .codex, hookEvent: entryType, phase: .modelUpdate,
                 sessionID: sessionID, model: model, turnID: context.turnID,
+                parentSessionID: context.parentSessionID, forkedFromSessionID: context.forkedFromSessionID,
+                surface: context.surface, sandboxPolicy: context.sandboxPolicy, approvalMode: context.approvalMode,
                 workingDirectory: context.cwd, source: .sessionLog
             ))
         }
@@ -223,8 +365,33 @@ public struct CodexAdapter: AgentAdapter {
                     workingDirectory: cwd, source: .sessionLog,
                     sourceDetail: "Codex file change", fileOperations: files
                 ))
+            case "thread_settings_applied":
+                let settings = AdapterHelpers.dictValue(payload, keys: ["thread_settings"])
+                let provider = AdapterHelpers.stringValue(settings, keys: ["model_provider_id", "model_provider"]) ?? context.modelProvider
+                if let provider { context.modelProvider = provider }
+                if let approval = AdapterHelpers.stringValue(settings, keys: ["approval_policy", "approval_mode"]) {
+                    context.approvalMode = approval
+                }
+                if let model = ReportedModel(
+                    AdapterHelpers.stringValue(settings, keys: ["model"]),
+                    provider: provider,
+                    effort: AdapterHelpers.stringValue(settings, keys: ["reasoning_effort", "effort"]),
+                    isAuxiliary: context.isAuxiliary
+                ) {
+                    context.turnModel = model
+                }
+                return .metadataUpdated
             case "task_started", "turn_started":
+                let attribution = AdapterHelpers.dictValue(payload, keys: ["turn_attribution"])
                 let turnID = AdapterHelpers.stringValue(payload, keys: ["turn_id"])
+                    ?? AdapterHelpers.stringValue(attribution, keys: ["turn_id"])
+                let trigger = AdapterHelpers.stringValue(attribution, keys: ["turn_trigger"])?.lowercased()
+                if trigger == "guardian_review" && context.surface == .unknown {
+                    context.surface = .guardian
+                    context.isAuxiliary = true
+                }
+                context.turnID = turnID ?? context.turnID
+                context.turnStartedAt = timestamp
                 return .envelope(
                     HookEnvelope(
                         receivedAt: timestamp,
@@ -239,9 +406,37 @@ public struct CodexAdapter: AgentAdapter {
                         summary: "Chat turn",
                         model: turnID != nil && turnID == context.turnID ? context.turnModel : nil,
                         turnID: turnID,
+                        parentSessionID: context.parentSessionID,
+                        forkedFromSessionID: context.forkedFromSessionID,
+                        surface: context.surface == .unknown ? nil : context.surface,
+                        sandboxPolicy: context.sandboxPolicy,
+                        approvalMode: context.approvalMode,
                         workingDirectory: cwd,
                         source: .sessionLog,
                         sourceDetail: "Model turn (metadata only)"
+                    )
+                )
+            case "agent_reasoning":
+                return .envelope(
+                    HookEnvelope(
+                        receivedAt: timestamp,
+                        agent: .codex,
+                        hookEvent: msgType,
+                        phase: .invocationStart,
+                        sessionID: sessionID,
+                        toolName: "model_invocation",
+                        category: .other,
+                        activeTitle: "Thinking",
+                        completedTitle: "Agent interaction",
+                        summary: "Reasoning",
+                        model: context.turnModel,
+                        turnID: context.turnID,
+                        parentSessionID: context.parentSessionID,
+                        forkedFromSessionID: context.forkedFromSessionID,
+                        surface: context.surface == .unknown ? nil : context.surface,
+                        workingDirectory: cwd,
+                        source: .sessionLog,
+                        sourceDetail: "Reasoning step (metadata only)"
                     )
                 )
             case "task_complete", "turn_complete":
@@ -259,6 +454,8 @@ public struct CodexAdapter: AgentAdapter {
                         completedTitle: "Agent interaction",
                         summary: "Chat turn",
                         turnID: turnID,
+                        parentSessionID: context.parentSessionID,
+                        surface: context.surface == .unknown ? nil : context.surface,
                         workingDirectory: cwd,
                         source: .sessionLog,
                         sourceDetail: "Model turn (metadata only)"
@@ -287,6 +484,31 @@ public struct CodexAdapter: AgentAdapter {
         if entryType == "response_item" {
             let payload = AdapterHelpers.dictValue(json, keys: ["payload"])
             let payloadType = (AdapterHelpers.stringValue(payload, keys: ["type"]) ?? "").lowercased()
+
+            if payloadType == "reasoning" {
+                return .envelope(
+                    HookEnvelope(
+                        receivedAt: timestamp,
+                        agent: .codex,
+                        hookEvent: "reasoning",
+                        phase: .invocationStart,
+                        sessionID: sessionID,
+                        toolName: "model_invocation",
+                        category: .other,
+                        activeTitle: "Thinking",
+                        completedTitle: "Agent interaction",
+                        summary: "Reasoning",
+                        model: context.turnModel,
+                        turnID: context.turnID,
+                        parentSessionID: context.parentSessionID,
+                        forkedFromSessionID: context.forkedFromSessionID,
+                        surface: context.surface == .unknown ? nil : context.surface,
+                        workingDirectory: cwd,
+                        source: .sessionLog,
+                        sourceDetail: "Reasoning step (metadata only)"
+                    )
+                )
+            }
 
             if payloadType == "web_search_call" || payloadType == "web_search" {
                 let action = AdapterHelpers.dictValue(payload, keys: ["action"])
@@ -536,7 +758,7 @@ public struct CodexAdapter: AgentAdapter {
             guard let server = AdapterHelpers.stringValue(item, keys: ["server"]),
                   let tool = AdapterHelpers.stringValue(item, keys: ["tool"]) else { return nil }
             toolName = SecretRedactor.redact("mcp__\(server)__\(tool)", maxLength: 140)
-            input = [:]
+            input = Self.decodeCodexArgs(from: item, keys: ["arguments", "input"], toolName: toolName)
         case "extension" where AdapterHelpers.stringValue(item, keys: ["kind"]) == "web.search":
             toolName = "web_search"
             input = ["query": AdapterHelpers.stringValue(item, keys: ["query"]) ?? "Hosted web search"]
@@ -569,6 +791,17 @@ public struct CodexAdapter: AgentAdapter {
             fileOperations: summary.fileOperations.isEmpty ? nil : summary.fileOperations, formattedCommand: summary.formattedCommand,
             reportedHostname: summary.reportedHostname
         )
+    }
+
+    static func extractSandboxLabel(from raw: Any?) -> String? {
+        if let str = raw as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : SecretRedactor.redact(trimmed, maxLength: 80)
+        }
+        if let dict = raw as? [String: Any], let mode = AdapterHelpers.stringValue(dict, keys: ["type", "mode"]) {
+            return SecretRedactor.redact(mode, maxLength: 80)
+        }
+        return nil
     }
 
     static func decodeCodexArgs(from payload: [String: Any], keys: [String], toolName: String) -> [String: Any] {
@@ -609,13 +842,17 @@ public struct CodexAdapter: AgentAdapter {
             return .sessionStart
         case "sessionend", "session_end":
             return .sessionEnd
-        case "pretooluse", "pre_tool_use":
+        case "userpromptsubmit", "user_prompt_submit":
+            return .invocationStart
+        case "permissionrequest", "permission_request":
+            return .waitingForPermission
+        case "pretooluse", "pre_tool_use", "subagentstart", "subagent_start":
             return .toolStart
-        case "posttooluse", "post_tool_use":
+        case "posttooluse", "post_tool_use", "subagentstop", "subagent_stop":
             return .toolComplete
         case "posttoolusefailure", "post_tool_use_failure":
             return .toolFail
-        case "stop":
+        case "stop", "interrupt":
             return .stop
         default:
             return .unknown

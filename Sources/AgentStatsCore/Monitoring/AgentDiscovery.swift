@@ -32,7 +32,7 @@ public enum AgentDiscovery {
         return HookLifecycleCoordinator.supportedAgents.map { agent in
             let configPath = installer.configURL(for: agent)?.path ?? ""
             let dirExists = installer.agentDirectoryExists(for: agent)
-            let gating = policy.map { $0.mode == .protect || $0.isNewToolsBlocked(for: agent) } ?? false
+            let gating = policy.map { $0.mode == .protect || $0.hasBlockedSessions } ?? false
             let hookStatus = installer.status(for: agent, requiresPreToolHook: gating, checkBundle: { bundleIssue })
             return DiscoveredIntegration(
                 agent: agent,
@@ -51,12 +51,14 @@ public enum AgentDiscovery {
         processSnapshots: [AgentKind: AgentProcessSnapshot],
         integrationStatuses: [AgentKind: IntegrationInstallStatus] = [:],
         hookConfigurationDates: [AgentKind: Date] = [:],
+        disabledAgents: Set<AgentKind> = [],
         now: Date = Date()
     ) -> [AgentCardState] {
         let agents: [AgentKind] = [.claudeCode, .codex, .antigravity, .other]
         var cards: [AgentCardState] = []
 
         for agent in agents {
+            if disabledAgents.contains(agent) { continue }
             let inFlight = snapshot.activeCalls
                 .filter { $0.agent == agent }
                 .sorted { $0.timestamp > $1.timestamp }
@@ -78,7 +80,8 @@ public enum AgentDiscovery {
                 snapshot: snapshot,
                 hookStatus: hookStatus,
                 isProcessRunning: isRunningProc,
-                hookConfigurationModifiedAt: hookConfigurationDates[agent]
+                hookConfigurationModifiedAt: hookConfigurationDates[agent],
+                sessionLogAvailable: hasSessionLogs(for: agent, snapshot: snapshot, diskAgents: [])
             )
 
             let shouldInclude = !inFlight.isEmpty
@@ -143,7 +146,8 @@ public enum AgentDiscovery {
         snapshot: EventStoreSnapshot,
         processSnapshots: [AgentKind: AgentProcessSnapshot],
         integrationStatuses: [AgentKind: IntegrationInstallStatus],
-        hookConfigurationDates: [AgentKind: Date] = [:]
+        hookConfigurationDates: [AgentKind: Date] = [:],
+        sessionLogAgents: Set<AgentKind> = []
     ) -> [AgentHealthSummary] {
         [AgentKind.antigravity, .codex, .claudeCode].map { agent in
             buildHealthSummary(
@@ -151,9 +155,20 @@ public enum AgentDiscovery {
                 snapshot: snapshot,
                 hookStatus: integrationStatuses[agent] ?? .notInstalled,
                 isProcessRunning: processSnapshots[agent]?.isRunning ?? false,
-                hookConfigurationModifiedAt: hookConfigurationDates[agent]
+                hookConfigurationModifiedAt: hookConfigurationDates[agent],
+                sessionLogAvailable: hasSessionLogs(for: agent, snapshot: snapshot, diskAgents: sessionLogAgents)
             )
         }
+    }
+
+    private static func hasSessionLogs(
+        for agent: AgentKind,
+        snapshot: EventStoreSnapshot,
+        diskAgents: Set<AgentKind>
+    ) -> Bool {
+        diskAgents.contains(agent)
+            || snapshot.lastEventSourceByAgent[agent] == .sessionLog
+            || (snapshot.sessionsByAgent[agent]?.contains(where: { $0.sourceStatuses[.sessionLog] == .active }) ?? false)
     }
 
     private static func buildHealthSummary(
@@ -161,7 +176,8 @@ public enum AgentDiscovery {
         snapshot: EventStoreSnapshot,
         hookStatus: IntegrationInstallStatus,
         isProcessRunning: Bool,
-        hookConfigurationModifiedAt: Date?
+        hookConfigurationModifiedAt: Date?,
+        sessionLogAvailable: Bool
     ) -> AgentHealthSummary {
         let lastHook = snapshot.lastHookEventAtByAgent[agent].flatMap {
             hookStatus.isInstalled && $0 >= (hookConfigurationModifiedAt ?? .distantPast) ? $0 : nil
@@ -189,7 +205,8 @@ public enum AgentDiscovery {
             activeSessionCount: snapshot.activeSessionIDsByAgent[agent]?.count ?? 0,
             lastEventAt: snapshot.lastActivityAtByAgent[agent],
             lastEventSource: lastEventSource,
-            lastHookEventAt: lastHook
+            lastHookEventAt: lastHook,
+            sessionLogAvailable: sessionLogAvailable
         )
     }
 

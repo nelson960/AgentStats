@@ -104,12 +104,14 @@ public enum DestinationClass: String, Codable, CaseIterable, Sendable {
 
 public enum ConnectionDirection: String, Codable, Sendable {
     case outbound
+    case inbound
     case inboundListening = "inbound_listening"
     case unknown
 
     public var displayName: String {
         switch self {
         case .outbound: return "Outbound"
+        case .inbound: return "Inbound"
         case .inboundListening: return "Listening"
         case .unknown: return "Unknown"
         }

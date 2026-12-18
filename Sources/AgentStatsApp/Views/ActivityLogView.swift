@@ -2,11 +2,13 @@ import SwiftUI
 import AppKit
 import AgentStatsCore
 
-enum InspectorTimeRange: String, CaseIterable, Identifiable {
+enum InspectorTimeRange: String, CaseIterable, Identifiable, Sendable {
     case lastHour = "Last hour"
     case today = "Today"
     case last24Hours = "Last 24h"
     case last7Days = "Last 7 days"
+    case last30Days = "Last 30 days"
+    case last90Days = "Last 90 days"
 
     var id: String { rawValue }
 
@@ -21,16 +23,30 @@ enum InspectorTimeRange: String, CaseIterable, Identifiable {
             return now.addingTimeInterval(-86_400)
         case .last7Days:
             return now.addingTimeInterval(-7 * 86_400)
+        case .last30Days:
+            return now.addingTimeInterval(-30 * 86_400)
+        case .last90Days:
+            return now.addingTimeInterval(-90 * 86_400)
         }
     }
 }
 
-private enum ActivityCategory: String, CaseIterable, Identifiable {
+private enum ActivityCategory: String, CaseIterable, Identifiable, Sendable {
     case all = "All activity"
     case shell = "Shell"
     case files = "Files"
     case web = "Web"
+    case browser = "Browser"
+    case computerUse = "Computer Use"
+    case screenCapture = "Screen Capture"
+    case media = "Media"
+    case clipboard = "Clipboard"
+    case automation = "App Control"
+    case systemSecurity = "System Security"
+    case remote = "Remote"
     case mcp = "MCP"
+    case subagent = "Subagent"
+    case other = "Other"
     case network = "Network"
     case security = "Security"
     case processes = "Process"
@@ -39,7 +55,7 @@ private enum ActivityCategory: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private struct ActivityFilters: Equatable {
+private struct ActivityFilters: Equatable, Sendable {
     var category: ActivityCategory = .all
     var agent: AgentKind?
     var project: String?
@@ -48,6 +64,7 @@ private struct ActivityFilters: Equatable {
     var status: ToolStatus?
     var blockedOnly = false
     var source: EventSource?
+    var verificationState: OperationVerificationState?
     var minimumSeverity: SecuritySeverity?
     var fileOperation: FileOperationKind?
     var destination: DestinationClass?
@@ -58,7 +75,7 @@ private struct ActivityFilters: Equatable {
 
     var hasAdvancedFilters: Bool {
         project != nil || session != nil || tool != nil || status != nil || blockedOnly
-            || source != nil || minimumSeverity != nil || fileOperation != nil
+            || source != nil || verificationState != nil || minimumSeverity != nil || fileOperation != nil
             || destination != nil || resource != nil || !newestFirst
     }
 
@@ -71,8 +88,18 @@ private struct ActivityFilters: Equatable {
         case .all, .resources: break
         case .shell: categories = [.shell]
         case .files: categories = [.file]
-        case .web: categories = [.web, .browser]
+        case .web: categories = [.web]
+        case .browser: categories = [.browser]
+        case .computerUse: categories = [.computerUse]
+        case .screenCapture: categories = [.screenCapture]
+        case .media: categories = [.media]
+        case .clipboard: categories = [.clipboard]
+        case .automation: categories = [.automation]
+        case .systemSecurity: categories = [.systemSecurity]
+        case .remote: categories = [.remote]
         case .mcp: categories = [.mcp]
+        case .subagent: categories = [.subagent]
+        case .other: categories = [.other]
         case .network: recordKinds = [.socketObservation]
         case .security: severity = severity ?? .notice
         case .processes: recordKinds = [.processObservation, .userControl]
@@ -94,6 +121,7 @@ private struct ActivityFilters: Equatable {
             destinationClass: destination,
             resourceKind: resource?.resourceKind,
             resourceKey: resource?.resourceKey,
+            verificationState: verificationState,
             searchText: search,
             sortNewestFirst: newestFirst,
             cursor: cursor,
@@ -104,6 +132,7 @@ private struct ActivityFilters: Equatable {
 
 struct ActivityLogView: View {
     @ObservedObject var model: AgentStatsModel
+    let isPresented: Bool
     @Binding var sessionLink: GuardSessionLink?
     let onShowIncident: (String) -> Void
 
@@ -120,11 +149,19 @@ struct ActivityLogView: View {
     @State private var showsFilters = false
     @State private var showsClearConfirmation = false
     @State private var isRebuilding = false
+    @State private var isExporting = false
     @State private var feedback: String?
+    @State private var loadTask: Task<Void, Never>?
+    @State private var reloadPending = false
+    @State private var preservePendingPage = true
 
-    private var isActive: Bool { model.guardTab == .activity }
+    private var isActive: Bool { isPresented }
 
     var body: some View {
+        if isPresented { activityContent }
+    }
+
+    private var activityContent: some View {
         VStack(spacing: 0) {
             toolbar
             Divider()
@@ -165,7 +202,7 @@ struct ActivityLogView: View {
             if isActive, let target { inspectActivity(target) }
         }
         .onChange(of: filters) { _, _ in if isActive { reload() } }
-        .onChange(of: selectedResourceKind) { _, _ in loadResources() }
+        .onChange(of: selectedResourceKind) { _, _ in reload() }
         .onChange(of: model.historyRevision) { _, _ in
             if isActive { reload(preservingPage: true) }
         }
@@ -188,12 +225,18 @@ struct ActivityLogView: View {
             Spacer(minLength: 10)
             GuardSearchField(prompt: "Search activity…", text: $filters.search)
                 .disabled(filters.category == .resources)
-            GuardScopeControls(agent: $filters.agent, timeRange: $filters.timeRange)
+            GuardScopeControls(
+                agent: $filters.agent,
+                timeRange: $filters.timeRange,
+                enabledAgents: [.claudeCode, .codex, .antigravity].filter {
+                    !model.preferences.disabledHookAgents.contains($0)
+                }
+            )
                 .pickerStyle(.menu)
                 .labelsHidden()
                 .fixedSize()
             Button {
-                if !showsFilters { facets = model.historyFacets() }
+                if !showsFilters { refreshFacets() }
                 showsFilters.toggle()
             } label: {
                 Label(
@@ -224,10 +267,10 @@ struct ActivityLogView: View {
             Picker("Session", selection: $filters.session) {
                 Text("All sessions").tag(String?.none)
                 if let session = filters.session, !facets.sessions.contains(session) {
-                    Text(session).tag(Optional(session))
+                    Text(sessionDisplayLabel(session)).tag(Optional(session))
                 }
                 ForEach(facets.sessions, id: \.self) { session in
-                    Text(session).tag(Optional(session))
+                    Text(sessionDisplayLabel(session)).tag(Optional(session))
                 }
             }
             Picker("Tool", selection: $filters.tool) {
@@ -247,6 +290,15 @@ struct ActivityLogView: View {
                 Text("Hooks").tag(Optional(EventSource.harnessHook))
                 Text("Session logs").tag(Optional(EventSource.sessionLog))
                 Text("OS observed").tag(Optional(EventSource.processObservation))
+            }
+            Picker("Evidence", selection: $filters.verificationState) {
+                Text("All evidence").tag(OperationVerificationState?.none)
+                ForEach(
+                    [OperationVerificationState.corroborated, .osObserved, .reportedOnly, .inferred],
+                    id: \.self
+                ) { state in
+                    Text(state.displayName).tag(Optional(state))
+                }
             }
             Picker("Severity", selection: $filters.minimumSeverity) {
                 Text("All severities").tag(SecuritySeverity?.none)
@@ -304,7 +356,7 @@ struct ActivityLogView: View {
             } else if let resource = filters.resource {
                 filterToken(resource.resourceKey) { filters.resource = nil }
             } else if let session = filters.session {
-                filterToken("Session · \(session)") { filters.session = nil }
+                filterToken(sessionDisplayLabel(session)) { filters.session = nil }
             }
 
             Spacer(minLength: 0)
@@ -364,6 +416,14 @@ struct ActivityLogView: View {
             }
             .width(min: 70, ideal: 94, max: 130)
 
+            TableColumn("Evidence") { item in
+                Text(item.evidenceBadgeText)
+                    .font(.caption)
+                    .foregroundStyle(item.evidenceBadgeColor)
+                    .lineLimit(1)
+            }
+            .width(min: 74, ideal: 104, max: 145)
+
             TableColumn("Outcome") { item in
                 Text(item.displayOutcome)
                     .font(.caption)
@@ -406,7 +466,7 @@ struct ActivityLogView: View {
         GuardInspector(id: item.id) {
             VStack(alignment: .leading, spacing: 4) {
                 Label(
-                    item.recordKind == .toolCall ? item.category.displayName : item.recordKind.displayName,
+                    item.recordKind == .toolCall || item.recordKind == .processObservation ? item.category.displayName : item.recordKind.displayName,
                     systemImage: item.operationIcon
                 )
                 .font(.caption.weight(.semibold))
@@ -422,6 +482,10 @@ struct ActivityLogView: View {
             InspectorOutcome(label: "Outcome", title: item.displayOutcome, detail: item.severity.label)
 
             ActivityIncidentLinks(item: item, model: model, onShowIncident: onShowIncident)
+
+            ActivityLineageLinks(item: item, model: model) { linkedID in
+                selectedID = linkedID
+            }
 
             ActivityOperationDetails(item: item)
 
@@ -441,9 +505,14 @@ struct ActivityLogView: View {
             }
             .font(.caption)
         } actions: {
-            if item.recordKind == .toolCall && !item.sessionID.isEmpty {
-                Button("Session Activity") {
-                    inspectSession(GuardSessionLink(agent: item.agent, sessionID: item.sessionID))
+            if !item.sessionID.isEmpty && item.sessionID != "user-control" {
+                if filters.session != item.sessionID {
+                    Button("Filter Session") {
+                        inspectSession(GuardSessionLink(agent: item.agent, sessionID: item.sessionID))
+                    }
+                }
+                Button("Open Session ↗") {
+                    model.openSessionInGuard(agent: item.agent, sessionID: item.sessionID, detailTab: .activity)
                 }
             }
             if !item.resources.isEmpty {
@@ -457,16 +526,6 @@ struct ActivityLogView: View {
                 }
                 .help("Resource history")
             }
-
-            Spacer(minLength: 0)
-            Button {
-                model.copyToPasteboard("\(item.title): \(item.argumentsSummary ?? item.summary)")
-                showFeedback("Copied event")
-            } label: {
-                Label("Copy Event Summary", systemImage: "document.on.document")
-                    .labelStyle(.iconOnly)
-            }
-            .help("Copy event summary")
         }
         .controlSize(.small)
     }
@@ -511,13 +570,10 @@ struct ActivityLogView: View {
             }
 
             Menu {
-                Button("Copy JSON") { copyJSON() }
-                    .disabled(pageItems.isEmpty || filters.category == .resources)
-                Button("Copy CSV") {
-                    model.copyToPasteboard(ActivityHistoryExporter.exportCSV(pageItems))
-                    showFeedback("Copied CSV")
-                }
-                .disabled(pageItems.isEmpty || filters.category == .resources)
+                Button("Copy Filtered JSON") { copyHistory(asJSON: true) }
+                    .disabled(isExporting || totalMatching == 0 || filters.category == .resources)
+                Button("Copy Filtered CSV") { copyHistory(asJSON: false) }
+                    .disabled(isExporting || totalMatching == 0 || filters.category == .resources)
                 Divider()
                 Button(isRebuilding ? "Rebuilding Index…" : "Rebuild Index") {
                     isRebuilding = true
@@ -550,63 +606,128 @@ struct ActivityLogView: View {
     }
 
     private func reload(preservingPage: Bool = false) {
-        if !preservingPage || showsFilters { facets = model.historyFacets() }
-        if filters.category == .resources {
-            loadResources()
+        guard isPresented else { return }
+        if loadTask != nil {
+            reloadPending = true
+            preservePendingPage = preservePendingPage && preservingPage
             return
         }
-        var query = filters.query()
+        let capturedFilters = filters
+        let resourceKind = selectedResourceKind
+        let capturedSelection = selectedID
+        let store = model.historyStore
+        let disabled = model.preferences.disabledHookAgents
+        var query = model.visibleHistoryQuery(filters.query())
         if preservingPage { query.limit = min(1000, max(query.limit, pageItems.count)) }
-        let page = model.queryHistory(query)
-        pageItems = page.items
-        totalMatching = page.totalMatchingCount
-        nextCursor = page.nextCursor
-        selectedOutsidePage = nil
-        if !pageItems.contains(where: { $0.id == selectedID }) {
-            if let selectedID {
-                var selectedQuery = filters.query()
-                selectedQuery.eventIDs = [selectedID]
-                selectedQuery.limit = 1
-                selectedOutsidePage = model.queryHistory(selectedQuery).items.first
+        let request = query
+        loadTask = Task { @MainActor in
+            if capturedFilters.category == .resources {
+                let entries = await Task.detached(priority: .utility) {
+                    store?.resourceFrequencies(kind: resourceKind, agent: capturedFilters.agent,
+                                               excludingAgents: disabled, since: capturedFilters.timeRange.startDate, limit: 50) ?? []
+                }.value
+                if isPresented && filters == capturedFilters && selectedResourceKind == resourceKind {
+                    resourceEntries = entries
+                    if !entries.contains(where: { $0.id == selectedResourceID }) {
+                        selectedResourceID = entries.first?.id
+                    }
+                }
+            } else {
+                let result = await Task.detached(priority: .utility) {
+                    let page = store?.query(request) ?? ActivityQueryPage(items: [], totalMatchingCount: 0, nextCursor: nil)
+                    var outside: ActivityHistoryItem?
+                    if let capturedSelection, !page.items.contains(where: { $0.id == capturedSelection }) {
+                        var exact = request
+                        exact.eventIDs = [capturedSelection]
+                        exact.limit = 1
+                        exact.includeTotalCount = false
+                        outside = store?.query(exact).items.first
+                    }
+                    return (page, outside)
+                }.value
+                if isPresented && filters == capturedFilters {
+                    pageItems = result.0.items
+                    totalMatching = result.0.totalMatchingCount
+                    nextCursor = result.0.nextCursor
+                    if selectedID == capturedSelection {
+                        selectedOutsidePage = result.1
+                        if !pageItems.contains(where: { $0.id == capturedSelection }) && result.1 == nil {
+                            selectedID = pageItems.first?.id
+                        }
+                    }
+                }
             }
-            if selectedOutsidePage == nil { selectedID = pageItems.first?.id }
+            finishLoad()
+        }
+    }
+
+    private func finishLoad() {
+        loadTask = nil
+        if reloadPending {
+            let preserve = preservePendingPage
+            reloadPending = false
+            preservePendingPage = true
+            reload(preservingPage: preserve)
         }
     }
 
     private func loadNextPage() {
-        guard let nextCursor else { return }
-        let page = model.queryHistory(filters.query(after: nextCursor))
-        let loadedIDs = Set(pageItems.map(\.id))
-        pageItems.append(contentsOf: page.items.filter { !loadedIDs.contains($0.id) })
-        totalMatching = page.totalMatchingCount
-        self.nextCursor = page.nextCursor
-    }
-
-    private func loadResources() {
-        resourceEntries = model.resourceFrequencies(
-            kind: selectedResourceKind,
-            agent: filters.agent,
-            since: filters.timeRange.startDate,
-            limit: 50
-        )
-        if !resourceEntries.contains(where: { $0.id == selectedResourceID }) {
-            selectedResourceID = resourceEntries.first?.id
+        guard loadTask == nil, let nextCursor else { return }
+        let capturedFilters = filters
+        var query = model.visibleHistoryQuery(filters.query(after: nextCursor))
+        query.includeTotalCount = false
+        let request = query
+        let store = model.historyStore
+        loadTask = Task { @MainActor in
+            let page = await Task.detached(priority: .utility) { store?.query(request) }.value
+            if isPresented && filters == capturedFilters, let page {
+                let loadedIDs = Set(pageItems.map(\.id))
+                pageItems.append(contentsOf: page.items.filter { !loadedIDs.contains($0.id) })
+                self.nextCursor = page.nextCursor
+            }
+            finishLoad()
         }
     }
 
-    private func inspectActivity(_ key: String) {
+    private func refreshFacets() {
+        let store = model.historyStore
+        let disabled = model.preferences.disabledHookAgents
+        Task { @MainActor in
+            facets = await Task.detached(priority: .utility) {
+                store?.facets(excludingAgents: disabled) ?? HistoryFacets()
+            }.value
+        }
+    }
+
+    private func inspectActivity(_ target: String) {
         model.guardActivityTarget = nil
-        guard let item = model.queryHistory(ActivityHistoryQuery(idempotencyKey: key, limit: 1)).items.first else {
+        let matched = model.queryHistory(ActivityHistoryQuery(idempotencyKey: target, limit: 1)).items.first
+            ?? model.queryHistory(ActivityHistoryQuery(eventIDs: [target], limit: 1)).items.first
+        guard let item = matched else {
             showFeedback("This event is unavailable in local history.")
             return
         }
         filters = ActivityFilters(agent: item.agent, session: item.sessionID)
+        if item.timestamp < filters.timeRange.startDate { filters.timeRange = .last90Days }
         selectedID = item.id
         reload()
     }
 
+    private func sessionDisplayLabel(_ sessionID: String) -> String {
+        if let match = model.allSessions().first(where: { $0.sessionID == sessionID }) {
+            let title = FormatHelpers.sessionTitle(for: match)
+            return "\(title) (\(sessionID.prefix(6)))"
+        }
+        return sessionID.count > 14 ? "Session · \(sessionID.prefix(8))…" : sessionID
+    }
+
     private func inspectSession(_ link: GuardSessionLink) {
         filters = ActivityFilters(agent: link.agent, session: link.sessionID)
+        filters.timeRange = .last90Days
+        selectedID = link.eventID
+        if link.eventID != nil {
+            reload()
+        }
     }
 
     private func showResourceHistory(_ resource: ActivityResourceRecord) {
@@ -614,12 +735,22 @@ struct ActivityLogView: View {
         filters.resource = resource
     }
 
-    private func copyJSON() {
-        do {
-            model.copyToPasteboard(try ActivityHistoryExporter.exportJSON(pageItems))
-            showFeedback("Copied JSON")
-        } catch {
-            showFeedback(error.localizedDescription)
+    private func copyHistory(asJSON: Bool) {
+        guard !isExporting, let store = model.historyStore else { return }
+        let query = model.visibleHistoryQuery(filters.query())
+        isExporting = true
+        Task { @MainActor in
+            defer { isExporting = false }
+            do {
+                let text = try await Task.detached(priority: .utility) {
+                    if asJSON { return try ActivityHistoryExporter.exportJSON(from: store, query: query) }
+                    return ActivityHistoryExporter.exportCSV(from: store, query: query)
+                }.value
+                model.copyToPasteboard(text)
+                showFeedback(asJSON ? "Copied JSON" : "Copied CSV")
+            } catch {
+                showFeedback(error.localizedDescription)
+            }
         }
     }
 
@@ -662,8 +793,133 @@ private struct ActivityIncidentLinks: View {
     }
 }
 
+private struct ActivityLineageLinks: View {
+    let item: ActivityHistoryItem
+    @ObservedObject var model: AgentStatsModel
+    let onSelectEvent: (String) -> Void
+    @State private var parentItem: ActivityHistoryItem?
+    @State private var childObservations: [ActivityHistoryItem] = []
+
+    var body: some View {
+        if parentItem != nil || !childObservations.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Execution Lineage").font(.subheadline.weight(.semibold))
+                if let parentItem {
+                    Button {
+                        onSelectEvent(parentItem.id)
+                    } label: {
+                        Label("Enclosing tool: \(parentItem.title)", systemImage: "arrow.turn.left.up")
+                    }
+                    .buttonStyle(.link)
+                }
+                if !childObservations.isEmpty {
+                    Text("Supporting OS Observations (\(childObservations.count))")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    ForEach(childObservations.prefix(10)) { child in
+                        Button {
+                            onSelectEvent(child.id)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: child.operationIcon)
+                                    .frame(width: 12)
+                                Text(child.summary.isEmpty ? child.title : child.summary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .font(.caption)
+                        }
+                        .buttonStyle(.link)
+                    }
+                    if childObservations.count > 10 {
+                        Text("\(childObservations.count - 10) more linked observations in history")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .onChange(of: item, initial: true) { _, _ in reload() }
+            .onChange(of: model.historyRevision) { _, _ in
+                if model.guardTab == .activity { reload() }
+            }
+        } else {
+            Color.clear
+                .frame(width: 0, height: 0)
+                .onChange(of: item, initial: true) { _, _ in reload() }
+                .onChange(of: model.historyRevision) { _, _ in
+                    if model.guardTab == .activity { reload() }
+                }
+        }
+    }
+
+    private func reload() {
+        if let parentCallID = item.parentToolCallID, !parentCallID.isEmpty {
+            let parentKey = ActivityHistoryItem.toolKey(
+                agent: item.agent,
+                sessionID: item.sessionID,
+                callID: parentCallID
+            )
+            parentItem = model.queryHistory(
+                ActivityHistoryQuery(idempotencyKey: parentKey, limit: 1)
+            ).items.first
+        } else {
+            parentItem = nil
+        }
+
+        if item.recordKind == .toolCall {
+            let rawCallID = item.resolvedToolCallID ?? item.id
+            if !rawCallID.isEmpty {
+                childObservations = model.queryHistory(
+                    ActivityHistoryQuery(
+                        agents: [item.agent],
+                        sessionID: item.sessionID,
+                        parentToolCallID: rawCallID,
+                        sortNewestFirst: false,
+                        limit: 25
+                    )
+                ).items
+                return
+            }
+        }
+        childObservations = []
+    }
+}
+
 extension ActivityHistoryItem {
     var displayOutcome: String { isBlocked ? "Blocked" : status.displayName }
+
+    fileprivate var evidenceBadgeText: String {
+        switch verificationState {
+        case .corroborated:
+            if supportingObservationCount > 0 {
+                return "Corroborated · \(supportingObservationCount) OS"
+            }
+            return "Corroborated"
+        case .osObserved:
+            return "OS observed"
+        case .inferred:
+            return "Inferred"
+        case .reportedOnly:
+            return "Reported"
+        case nil:
+            return (source == .processObservation || recordKind == .processObservation || recordKind == .socketObservation)
+                ? "OS observed"
+                : "Reported"
+        }
+    }
+
+    fileprivate var evidenceBadgeColor: Color {
+        switch verificationState {
+        case .corroborated: return .green
+        case .osObserved: return .blue
+        case .inferred: return .orange
+        case .reportedOnly: return .secondary
+        case nil:
+            return (source == .processObservation || recordKind == .processObservation || recordKind == .socketObservation)
+                ? .blue
+                : .secondary
+        }
+    }
 
     fileprivate var indicatorColor: Color {
         if isBlocked { return .red }
@@ -678,18 +934,17 @@ extension ActivityHistoryItem {
     fileprivate var operationIcon: String {
         switch recordKind {
         case .securityIncident: return "exclamationmark.shield"
-        case .processObservation: return "cpu"
+        case .processObservation:
+            switch category {
+            case .file, .media, .systemSecurity, .web, .browser:
+                return category.symbolName
+            default:
+                return "cpu"
+            }
         case .socketObservation: return "network"
         case .userControl: return "hand.raised"
         case .toolCall:
-            switch category {
-            case .shell: return "terminal"
-            case .file: return "doc"
-            case .web, .browser: return "globe"
-            case .mcp: return "point.3.connected.trianglepath.dotted"
-            case .subagent: return "person.2"
-            case .other: return "gearshape"
-            }
+            return category.symbolName
         }
     }
 }

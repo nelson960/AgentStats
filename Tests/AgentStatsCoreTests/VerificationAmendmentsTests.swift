@@ -772,8 +772,9 @@ final class VerificationAmendmentsTests: XCTestCase {
             XCTAssertNotNil(result.matchedRule, "False negative missed rule on \(label)")
             XCTAssertNotNil(incident, "Missing security incident on \(label)")
 
-            // Verify Monitor and Warn NEVER deny the same corpus item
-            for nonBlockingMode in [GuardMode.monitor, GuardMode.warn] {
+            // Verify Monitor and migrated legacy Warn policies never deny the same corpus item.
+            let migratedMode = try JSONDecoder().decode(GuardMode.self, from: Data("\"warn\"".utf8))
+            for nonBlockingMode in [GuardMode.monitor, migratedMode] {
                 var passivePolicy = policy
                 passivePolicy.mode = nonBlockingMode
                 let (passiveResult, _) = SecurityRuleEngine.evaluate(context: ctx, policy: passivePolicy)

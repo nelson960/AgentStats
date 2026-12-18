@@ -4,16 +4,24 @@ import AgentStatsCore
 struct CurrentActivityView: View {
     let cards: [AgentCardState]
     let recentEvents: [ToolEvent]
+    let osObservationsForAgent: (AgentKind) -> [ActivityHistoryItem]
+    let sessionsForAgent: (AgentKind) -> [SessionRecord]
+    let todayTokensForAgent: (AgentKind) -> TokenUsageRecord?
+    let selectedTabForAgent: (AgentKind) -> Binding<InspectorTab>
     let workingCount: Int
+    let hasConfiguredIntegrations: Bool
     let expandedAgent: AgentKind?
     let now: Date
     @ObservedObject var preferences: ActivityPreferences
     let onToggleInspector: (AgentKind) -> Void
     let onOpenSettings: () -> Void
     let onOpenActivity: (ToolEvent) -> Void
-    let onCopy: (String) -> Void
+    let onOpenHistoryItem: (ActivityHistoryItem) -> Void
+    let onInspectSession: (SessionRecord, SessionDetailTab) -> Void
+    let onInspectTodayUsage: (AgentKind, SessionRecord?) -> Void
     var onStopProcess: ((AgentKind, ObservedProcess) -> Void)?
     var onStopWorkers: ((AgentKind) -> Void)?
+    var onStopAgent: ((AgentKind) -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -22,9 +30,11 @@ struct CurrentActivityView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(workingCount > 0 ? "\(workingCount) \(workingCount == 1 ? "agent" : "agents") active" : "\(cards.count) detected")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(workingCount > 0 ? Color.green : .secondary)
+                if workingCount > 0 {
+                    Text("\(workingCount) \(workingCount == 1 ? "agent" : "agents") active")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Color.green)
+                }
             }
 
             if cards.isEmpty {
@@ -33,11 +43,13 @@ struct CurrentActivityView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Configure Hooks") {
-                        onOpenSettings()
+                    if !hasConfiguredIntegrations {
+                        Button("Enable Agents") {
+                            onOpenSettings()
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption2)
                     }
-                    .buttonStyle(.link)
-                    .font(.caption2)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
@@ -47,14 +59,21 @@ struct CurrentActivityView: View {
                     AgentActivityCard(
                         card: card,
                         recentEvents: recentEvents,
+                        osObservations: osObservationsForAgent(card.agent),
+                        sessions: sessionsForAgent(card.agent),
+                        todayTokens: todayTokensForAgent(card.agent),
+                        selectedTab: selectedTabForAgent(card.agent),
                         isExpanded: expandedAgent == card.agent,
                         now: now,
                         preferences: preferences,
                         onToggleExpand: { onToggleInspector(card.agent) },
                         onStopProcess: { proc in onStopProcess?(card.agent, proc) },
                         onStopWorkers: { onStopWorkers?(card.agent) },
+                        onStopAgent: { onStopAgent?(card.agent) },
                         onOpenActivity: onOpenActivity,
-                        onCopy: onCopy
+                        onOpenHistoryItem: onOpenHistoryItem,
+                        onInspectSession: onInspectSession,
+                        onInspectTodayUsage: onInspectTodayUsage
                     )
                 }
             }
@@ -65,14 +84,21 @@ struct CurrentActivityView: View {
 private struct AgentActivityCard: View {
     let card: AgentCardState
     let recentEvents: [ToolEvent]
+    let osObservations: [ActivityHistoryItem]
+    let sessions: [SessionRecord]
+    let todayTokens: TokenUsageRecord?
+    @Binding var selectedTab: InspectorTab
     let isExpanded: Bool
     let now: Date
     @ObservedObject var preferences: ActivityPreferences
     let onToggleExpand: () -> Void
     var onStopProcess: ((ObservedProcess) -> Void)?
     var onStopWorkers: (() -> Void)?
+    var onStopAgent: (() -> Void)?
     let onOpenActivity: (ToolEvent) -> Void
-    let onCopy: (String) -> Void
+    let onOpenHistoryItem: (ActivityHistoryItem) -> Void
+    let onInspectSession: (SessionRecord, SessionDetailTab) -> Void
+    let onInspectTodayUsage: (AgentKind, SessionRecord?) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -86,12 +112,19 @@ private struct AgentActivityCard: View {
                 AgentInspectorView(
                     card: card,
                     recentEvents: recentEvents,
+                    osObservations: osObservations,
+                    sessions: sessions,
+                    todayTokens: todayTokens,
                     now: now,
+                    selectedTab: $selectedTab,
                     preferences: preferences,
                     onStopProcess: onStopProcess,
-                    onStopAgent: onStopWorkers,
+                    onStopWorkers: onStopWorkers,
+                    onStopAgent: onStopAgent,
                     onOpenActivity: onOpenActivity,
-                    onCopy: onCopy
+                    onOpenHistoryItem: onOpenHistoryItem,
+                    onInspectSession: onInspectSession,
+                    onInspectTodayUsage: onInspectTodayUsage
                 )
             }
         }

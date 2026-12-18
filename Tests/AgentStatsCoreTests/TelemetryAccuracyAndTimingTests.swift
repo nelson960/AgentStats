@@ -33,8 +33,9 @@ final class TelemetryAccuracyAndTimingTests: XCTestCase {
             RawProcessRecord(
                 pid: 18566,
                 parentPID: 1,
-                name: "ChatGPT",
-                executablePath: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+                name: "codex",
+                executablePath: "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+                commandLine: "codex app-server",
                 cpuTimeNanoseconds: 1_000_000_000,
                 residentBytes: 388 * 1024 * 1024,
                 diskReadBytes: 10 * 1024 * 1024,
@@ -63,7 +64,7 @@ final class TelemetryAccuracyAndTimingTests: XCTestCase {
                 diskReadBytes: 0,
                 diskWrittenBytes: 0
             ),
-            // Unrelated browser must NOT be classified
+            // Unrelated browser & generic ChatGPT chat window must NOT be classified
             RawProcessRecord(
                 pid: 99001,
                 parentPID: 1,
@@ -71,6 +72,14 @@ final class TelemetryAccuracyAndTimingTests: XCTestCase {
                 executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
                 cpuTimeNanoseconds: 9_000_000_000,
                 residentBytes: 500_000_000
+            ),
+            RawProcessRecord(
+                pid: 99002,
+                parentPID: 1,
+                name: "ChatGPT",
+                executablePath: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+                cpuTimeNanoseconds: 2_000_000_000,
+                residentBytes: 300_000_000
             )
         ]
 

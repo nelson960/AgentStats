@@ -9,7 +9,7 @@ on:
 jobs:
   test-and-build:
     name: Swift Test & App Bundle (macOS)
-    runs-on: macos-15
+    runs-on: xcode-27
 
     steps:
       - name: Checkout repository

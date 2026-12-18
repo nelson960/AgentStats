@@ -71,8 +71,20 @@ public enum SpoolPaths {
         return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
     }
 
-    /// Removes daily spool files older than `retentionDays` to keep local storage bounded.
-    public static func pruneOldSpoolFiles(in directory: URL = defaultSpoolDirectory, retentionDays: Int = 7) {
-        JournalStore.pruneDirectory(directory, retentionDays: retentionDays, maxTotalBytes: nil)
+    /// Approved 48-hour post-ingestion hook spool retention and bounded spool directory ceiling.
+    public static let defaultSpoolRetentionHours = 48
+    public static let defaultMaxSpoolBytes: UInt64 = 128 * 1024 * 1024
+
+    /// Removes daily spool files older than `maxAgeHours` (default 48h) and enforces a byte cap.
+    public static func pruneOldSpoolFiles(
+        in directory: URL = defaultSpoolDirectory,
+        maxAgeHours: Int = defaultSpoolRetentionHours,
+        maxTotalBytes: UInt64 = defaultMaxSpoolBytes
+    ) {
+        JournalStore.pruneDirectory(
+            directory,
+            maxAge: TimeInterval(max(1, maxAgeHours)) * 3600,
+            maxTotalBytes: maxTotalBytes
+        )
     }
 }

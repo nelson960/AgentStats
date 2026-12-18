@@ -12,6 +12,17 @@ struct ProtectionRulesSheet: View {
     @State private var newDestinationHost = ""
     @State private var newDestinationPort = ""
     @State private var newDestinationNote = ""
+    @State private var newDestinationAction: RuleAction = .monitor
+    @State private var showingNewRule = false
+    @State private var editingRuleID: String?
+    @State private var draftRuleName = ""
+    @State private var draftRuleDescription = ""
+    @State private var draftRulePathPattern = ""
+    @State private var draftRuleAction: RuleAction = .block
+    @State private var draftRuleAgent: AgentKind?
+    @State private var draftRuleWorkspace = ""
+    @State private var draftRuleSession = ""
+    @State private var draftRuleOperations: Set<RuleOperation> = [.read, .write, .delete, .execute]
 
     private enum Section: String, CaseIterable {
         case rules = "Rules"
@@ -95,13 +106,38 @@ struct ProtectionRulesSheet: View {
     private var rulesView: some View {
         GuardSplitView(fraction: 0.40, minimumLeading: 230, minimumTrailing: 340) {
             VStack(spacing: 4) {
-                GuardSearchField(prompt: "Find a rule…", text: $ruleSearch)
-                    .padding(.horizontal, 10)
-                    .padding(.top, 10)
+                HStack(spacing: 6) {
+                    GuardSearchField(prompt: "Find a rule…", text: $ruleSearch)
+                    Button {
+                        editingRuleID = nil
+                        draftRuleName = ""
+                        draftRuleDescription = ""
+                        draftRulePathPattern = ""
+                        draftRuleAction = .block
+                        draftRuleAgent = nil
+                        draftRuleWorkspace = ""
+                        draftRuleSession = ""
+                        draftRuleOperations = [.read, .write, .delete, .execute]
+                        showingNewRule = true
+                    } label: {
+                        Label("New Rule", systemImage: "plus")
+                            .labelStyle(.iconOnly)
+                    }
+                    .help("Create custom rule")
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 10)
                 List(matchingRules, selection: $selectedRuleID) { rule in
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(rule.name)
-                            .font(.subheadline.weight(.medium))
+                        HStack(spacing: 4) {
+                            Text(rule.name)
+                                .font(.subheadline.weight(.medium))
+                            if rule.nonWaivable {
+                                Image(systemName: "lock.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                         Text(rule.isEnabled ? rule.action.displayName : "Disabled")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -119,9 +155,37 @@ struct ProtectionRulesSheet: View {
             if let selectedRuleID, let rule = model.guardPolicy.rule(withID: selectedRuleID) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        Text("\(rule.category.displayName) · \(rule.severity.displayName)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                        HStack {
+                            Text("\(rule.category.displayName) · \(rule.severity.displayName)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if rule.nonWaivable {
+                                Label("Protected core rule", systemImage: "lock.shield")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            } else if rule.isCustom {
+                                HStack(spacing: 6) {
+                                    Button("Edit") {
+                                        editingRuleID = rule.id
+                                        draftRuleName = rule.name
+                                        draftRuleDescription = rule.description
+                                        draftRulePathPattern = rule.pathPatterns.joined(separator: ", ")
+                                        draftRuleAction = rule.action
+                                        draftRuleAgent = rule.scopedAgents?.first
+                                        draftRuleWorkspace = rule.scopedWorkspacePaths?.joined(separator: ", ") ?? ""
+                                        draftRuleSession = rule.scopedSessionID ?? ""
+                                        draftRuleOperations = Set(rule.operations)
+                                        showingNewRule = true
+                                    }
+                                    .controlSize(.small)
+                                    Button("Delete Rule", role: .destructive) {
+                                        model.deleteRule(id: rule.id)
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
                         Text(rule.name).font(.title2.weight(.semibold))
                         Text(rule.description).foregroundStyle(.secondary)
 
@@ -151,17 +215,49 @@ struct ProtectionRulesSheet: View {
                         }
                         .fixedSize()
 
+                        if !rule.pathPatterns.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Matched paths")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                ForEach(rule.pathPatterns, id: \.self) { pattern in
+                                    Text(pattern)
+                                        .font(.caption2.monospaced())
+                                }
+                            }
+                        }
+
+                        if let scopedAgents = rule.scopedAgents, !scopedAgents.isEmpty {
+                            Text("Scoped to agents: \(scopedAgents.map(\.displayName).joined(separator: ", "))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let scopedWorkspaces = rule.scopedWorkspacePaths, !scopedWorkspaces.isEmpty {
+                            Text("Scoped to workspaces: \(scopedWorkspaces.joined(separator: ", "))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let scopedSession = rule.scopedSessionID, !scopedSession.isEmpty {
+                            Text("Scoped to session: \(scopedSession)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if rule.requiresUserPresenceForException {
+                            Label("Temporary exceptions require Touch ID or passcode", systemImage: "touchid")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         if rule.bypassesWorkspaceTrust {
                             Label("Applies inside trusted workspaces", systemImage: "lock.shield")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         if rule.isObservationOnly {
-                            Text("Reports outbound connections observed by macOS.")
+                            Text("Reports public network connections observed by macOS.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else if rule.action == .block {
-                            Text("Blocking applies in Protect mode through supported pre-tool hooks.")
+                            Text("Blocking applies in Protect mode through supported pre-tool hooks. Eligible non-waivable file and process rules can also be enforced by Endpoint Security.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -173,6 +269,88 @@ struct ProtectionRulesSheet: View {
             } else {
                 Text("Select a rule").foregroundStyle(.secondary)
             }
+        }
+        .sheet(isPresented: $showingNewRule) {
+            VStack(alignment: .leading, spacing: 11) {
+                Text(editingRuleID == nil ? "Create Custom Rule" : "Edit Custom Rule").font(.headline)
+                TextField("Rule name", text: $draftRuleName)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Description", text: $draftRuleDescription)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Path pattern(s) (comma-separated, e.g. ~/.npmrc, **/*.secret)", text: $draftRulePathPattern)
+                    .textFieldStyle(.roundedBorder)
+                HStack(spacing: 10) {
+                    Text("Operations").font(.caption).foregroundStyle(.secondary)
+                    ForEach([RuleOperation.read, .write, .delete, .execute], id: \.self) { op in
+                        Toggle(op.rawValue.capitalized, isOn: Binding(
+                            get: { draftRuleOperations.contains(op) },
+                            set: { on in
+                                if on { draftRuleOperations.insert(op) }
+                                else if draftRuleOperations.count > 1 { draftRuleOperations.remove(op) }
+                            }
+                        ))
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                    }
+                }
+                Picker("Action", selection: $draftRuleAction) {
+                    ForEach(RuleAction.allCases, id: \.self) { action in
+                        Text(action.displayName).tag(action)
+                    }
+                }
+                Picker("Agent scope", selection: $draftRuleAgent) {
+                    Text("All agents").tag(AgentKind?.none)
+                    ForEach([AgentKind.claudeCode, .codex, .antigravity].filter {
+                        !model.preferences.disabledHookAgents.contains($0)
+                    }) { ag in
+                        Text(ag.displayName).tag(Optional(ag))
+                    }
+                }
+                TextField("Optional workspace scope (/path/to/repo)", text: $draftRuleWorkspace)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Optional session ID scope", text: $draftRuleSession)
+                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    Button("Cancel", role: .cancel) { showingNewRule = false }
+                    Spacer()
+                    Button(editingRuleID == nil ? "Create Rule" : "Save Changes") {
+                        let cleanName = draftRuleName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let patterns = draftRulePathPattern
+                            .split(separator: ",")
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                        let cleanWS = draftRuleWorkspace.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanSess = draftRuleSession.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let ruleID = editingRuleID ?? "custom-\(UUID().uuidString.prefix(8).lowercased())"
+                        let rule = GuardRule(
+                            id: ruleID,
+                            packID: "custom",
+                            name: cleanName,
+                            description: draftRuleDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Custom user security rule" : draftRuleDescription,
+                            category: .sensitiveData,
+                            severity: draftRuleAction == .block ? .critical : .warning,
+                            action: draftRuleAction,
+                            isEnabled: model.guardPolicy.rule(withID: ruleID)?.isEnabled ?? true,
+                            bypassesWorkspaceTrust: true,
+                            nonWaivable: false,
+                            isCustom: true,
+                            scopedAgents: draftRuleAgent.map { [$0] },
+                            scopedWorkspacePaths: cleanWS.isEmpty ? nil : [cleanWS],
+                            scopedSessionID: cleanSess.isEmpty ? nil : cleanSess,
+                            operations: Array(draftRuleOperations),
+                            pathPatterns: patterns
+                        )
+                        model.upsertRule(rule)
+                        selectedRuleID = rule.id
+                        editingRuleID = nil
+                        showingNewRule = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(draftRuleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draftRulePathPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(18)
+            .frame(width: 450)
         }
     }
 
@@ -245,7 +423,7 @@ struct ProtectionRulesSheet: View {
                     "Warn on unseen public endpoints",
                     isOn: Binding(
                         get: { model.guardPolicy.notifyOnNewPublicEndpoint },
-                        set: { enabled in model.updateGuardPolicy { $0.notifyOnNewPublicEndpoint = enabled } }
+                        set: { enabled in model.setNotifyOnNewPublicEndpoint(enabled) }
                     )
                 )
                 .font(.caption)
@@ -256,15 +434,28 @@ struct ProtectionRulesSheet: View {
                     .textFieldStyle(.roundedBorder)
                 TextField("Port (optional)", text: $newDestinationPort)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 110)
+                    .frame(width: 95)
+                Picker("Action", selection: $newDestinationAction) {
+                    ForEach(RuleAction.allCases, id: \.self) { action in
+                        Text(action.displayName).tag(action)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 85)
                 TextField("Note", text: $newDestinationNote)
                     .textFieldStyle(.roundedBorder)
                 Button("Add") {
                     let port = Int(destinationPortText)
-                    model.addTrustedDestination(destination: newDestinationHost, port: port, note: newDestinationNote)
+                    model.addTrustedDestination(
+                        destination: newDestinationHost,
+                        port: port,
+                        note: newDestinationNote,
+                        action: newDestinationAction
+                    )
                     newDestinationHost = ""
                     newDestinationPort = ""
                     newDestinationNote = ""
+                    newDestinationAction = .monitor
                 }
                 .disabled(newDestinationHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isDestinationPortValid)
             }
@@ -275,10 +466,14 @@ struct ProtectionRulesSheet: View {
                     .foregroundStyle(.red)
             }
 
+            Text("Block applies to all attributed agent connections in Protect. Remove the destination restriction to grant access.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
             ForEach(model.guardPolicy.trustedDestinations) { dest in
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(dest.port.map { "\(dest.destination):\($0)" } ?? dest.destination)
+                        Text(dest.port.map { "\(dest.destination):\($0) · \(dest.action.displayName)" } ?? "\(dest.destination) · \(dest.action.displayName)")
                             .font(.caption.weight(.medium).monospaced())
                         if !dest.note.isEmpty {
                             Text(dest.note).font(.caption2).foregroundStyle(.secondary)

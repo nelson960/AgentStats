@@ -6,6 +6,81 @@ final class StageDEnforcementAndControlTests: XCTestCase {
     private var tempRoot: URL!
     private var fakeHome: URL!
 
+    func testSessionLocksNeverActivateUnrelatedGlobalRulesOrDestinations() throws {
+        let store = GuardPolicyStore(rootDirectory: tempRoot)
+        let target = fakeHome.appendingPathComponent(".ssh/id_rsa").path
+        let destination = TrustedDestinationRule(destination: "192.0.2.1", port: 443, action: .block)
+        for (mode, paused) in [(GuardMode.monitor, false), (.protect, true)] {
+            var policy = GuardPolicySnapshot.defaultPolicy()
+            policy.mode = mode
+            policy.isProtectionPaused = paused
+            policy.blockedSessions = ["locked"]
+            policy.trustedDestinations = [destination]
+            try store.save(policy)
+            for session in ["other", "locked"] {
+                let payload = try JSONSerialization.data(withJSONObject: ["session_id": session, "tool_name": "Read",
+                    "tool_input": ["file_path": target]])
+                let result = HookGuardEvaluator.evaluateHook(agent: .claudeCode, hookEventHint: "PreToolUse", rawStdinData: payload,
+                    guardRootDirectory: tempRoot, homeDirectory: fakeHome, requireLiveApp: false)
+                if session == "locked" {
+                    guard case .deny = result.responseAction else { XCTFail("Session lock must deny"); continue }
+                } else {
+                    XCTAssertEqual(result.responseAction, .passThrough, "Unrelated session must retain global mode semantics")
+                }
+            }
+            XCTAssertNil(NENetworkPolicyConfiguration.blockedDestination(policy: policy, address: "192.0.2.1", hostname: nil, port: 443))
+            XCTAssertEqual(policy.effectiveFailMode, .failOpen)
+        }
+        XCTAssertEqual(try JSONDecoder().decode(GuardMode.self, from: Data("\"warn\"".utf8)), .monitor)
+        XCTAssertEqual(GuardMode.allCases, [.monitor, .protect])
+    }
+
+    func testVerifiedAuthorizationLineageUsesLiveBirthAndParentIdentity() throws {
+        let directory = URL(fileURLWithPath: "/private/tmp/lineage-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("codex")
+        let source = directory.appendingPathComponent("parent.c")
+        try """
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <spawn.h>
+        #include <sys/wait.h>
+        extern char **environ;
+        int main(void) {
+            pid_t pid;
+            char *args[] = {"sleep", "5", NULL};
+            if (posix_spawn(&pid, "/bin/sleep", NULL, NULL, args, environ)) return 1;
+            printf("%d\\n", pid);
+            fflush(stdout);
+            waitpid(pid, NULL, 0);
+            return 0;
+        }
+        """.write(to: source, atomically: true, encoding: .utf8)
+        let compiler = Process()
+        compiler.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        compiler.arguments = [source.path, "-o", executable.path]
+        try compiler.run()
+        compiler.waitUntilExit()
+        XCTAssertEqual(compiler.terminationStatus, 0)
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = executable
+        process.standardOutput = output
+        try process.run()
+        defer { if process.isRunning { process.terminate() }; process.waitUntilExit() }
+        let data = output.fileHandleForReading.availableData
+        let pid = try XCTUnwrap(Int32(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        XCTAssertEqual(proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size), size)
+        let birth = (UInt64(info.pbi_start_tvsec), UInt64(info.pbi_start_tvusec))
+        XCTAssertEqual(ProcessMonitor.verifiedAgentLineage(startPID: pid, userID: getuid(), expectedBirth: birth,
+            expectedParentPID: process.processIdentifier, deadlineUptime: DispatchTime.now().uptimeNanoseconds + 100_000_000), .codex)
+        XCTAssertNil(ProcessMonitor.verifiedAgentLineage(startPID: pid, userID: getuid(), expectedBirth: (birth.0 + 1, birth.1),
+            deadlineUptime: DispatchTime.now().uptimeNanoseconds + 100_000_000))
+    }
+
     override func setUpWithError() throws {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent("AgentStatsStageDTests-\(UUID().uuidString)", isDirectory: true)
@@ -248,7 +323,7 @@ final class StageDEnforcementAndControlTests: XCTestCase {
         }
         XCTAssertTrue(process.isRunning)
 
-        // Valid Emergency Stop plan blocks new tools in GuardPolicyStore BEFORE terminating `/bin/sleep`
+        // Valid Stop plan terminates `/bin/sleep` cleanly without adding any sticky tool block.
         let validObserved = ObservedProcess(
             pid: sleepPID,
             parentPID: ownPID,
@@ -259,7 +334,7 @@ final class StageDEnforcementAndControlTests: XCTestCase {
             userID: bsd.pbi_uid
         )
         let stopPlan = ProcessControl.buildPlan(
-            scope: .emergencyStopAgent,
+            scope: .stopAgent,
             agent: .codex,
             snapshots: [
                 .codex: AgentProcessSnapshot(
@@ -269,7 +344,6 @@ final class StageDEnforcementAndControlTests: XCTestCase {
                 )
             ]
         )
-        XCTAssertTrue(stopPlan.blockNewToolsFirst)
         XCTAssertEqual(stopPlan.targets.map(\.pid), [sleepPID])
 
         let policyStore = GuardPolicyStore(rootDirectory: tempRoot)
@@ -277,49 +351,49 @@ final class StageDEnforcementAndControlTests: XCTestCase {
         try installer.install(for: .codex)
         let liveLease = try AppLivenessLease.acquire(rootDirectory: tempRoot)
         defer { liveLease.release() }
-        let result = ProcessControl.executePlan(stopPlan, forceKill: false, graceTimeoutSeconds: 2.0,
-                                                policyStore: policyStore, livenessLease: liveLease, installer: installer)
+        let result = ProcessControl.executePlan(stopPlan, forceKill: false, graceTimeoutSeconds: 2.0)
         process.waitUntilExit()
 
-        XCTAssertTrue(result.emergencyPolicySaved)
-        XCTAssertNil(result.blockCoverageMessage)
         XCTAssertEqual(result.terminatedPIDs, [sleepPID])
         XCTAssertTrue(result.isFullyStopped)
         XCTAssertFalse(process.isRunning)
 
-        // Verify Emergency Stop persisted new-tool block for Codex in GuardPolicyStore
-        let updatedPolicy = policyStore.load()
-        XCTAssertFalse(updatedPolicy.blockNewTools)
-        XCTAssertTrue(updatedPolicy.hasEmergencyBlock)
-        XCTAssertTrue(updatedPolicy.isNewToolsBlocked(for: .codex))
-        XCTAssertFalse(updatedPolicy.isNewToolsBlocked(for: .claudeCode))
-
-        // Verify HookGuardEvaluator immediately blocks new Codex tools (even safe `ls`) while Emergency Stop active & app live
+        // Stopping processes leaves policy unlocked; new Codex tools pass through unless a session lock is set.
         let safeCodexHook = """
         {"session_id":"s-safe","tool_name":"Bash","cwd":"\(fakeHome.path)","tool_input":{"command":"ls -la"}}
         """.data(using: .utf8)!
-        let blockedByEmergency = HookGuardEvaluator.evaluateHook(
+        let passOutcome = HookGuardEvaluator.evaluateHook(
             agent: .codex,
             hookEventHint: "PreToolUse",
             rawStdinData: safeCodexHook,
             guardRootDirectory: tempRoot,
             homeDirectory: fakeHome
         )
-        guard case .deny(_, let emergencyRuleID) = blockedByEmergency.responseAction else {
-            return XCTFail("Expected emergency stop to deny new Codex tool call")
-        }
-        XCTAssertEqual(emergencyRuleID, "emergency-block-new-tools")
+        XCTAssertEqual(passOutcome.responseAction, .passThrough)
 
-        // Verify releasing the liveness lock immediately disarms Emergency Stop blocking
-        liveLease.release()
-        let quitEmergency = HookGuardEvaluator.evaluateHook(
+        // Explicit session lock denies tools while app live, and liveness release immediately disarms it.
+        try policyStore.update { $0.blockedSessions = ["s-safe"] }
+        let blockedBySession = HookGuardEvaluator.evaluateHook(
             agent: .codex,
             hookEventHint: "PreToolUse",
             rawStdinData: safeCodexHook,
             guardRootDirectory: tempRoot,
             homeDirectory: fakeHome
         )
-        XCTAssertEqual(quitEmergency.responseAction, .passThrough)
+        guard case .deny(_, let sessionRuleID) = blockedBySession.responseAction else {
+            return XCTFail("Expected session lock to deny new Codex tool call")
+        }
+        XCTAssertEqual(sessionRuleID, "emergency-session-block")
+
+        liveLease.release()
+        let quitSessionLock = HookGuardEvaluator.evaluateHook(
+            agent: .codex,
+            hookEventHint: "PreToolUse",
+            rawStdinData: safeCodexHook,
+            guardRootDirectory: tempRoot,
+            homeDirectory: fakeHome
+        )
+        XCTAssertEqual(quitSessionLock.responseAction, .passThrough)
     }
 
     func testQuitSafetyBypassesProtectFailClosedAndEmergencyStopWhenAppNotLive() throws {
@@ -338,7 +412,7 @@ final class StageDEnforcementAndControlTests: XCTestCase {
         var policy = policyStore.load()
         policy.mode = .protect
         policy.protectionFailMode = .failClosed
-        policy.blockNewTools = true
+        policy.blockedSessions = ["s-quit"]
         try policyStore.save(policy)
 
         // Without AppLivenessLease (e.g. app quit, crashed, or SIGKILLed), Guard must NEVER block.
@@ -387,14 +461,12 @@ final class StageDEnforcementAndControlTests: XCTestCase {
         let policyStore = GuardPolicyStore(rootDirectory: tempRoot)
         var policy = policyStore.load()
         policy.mode = .protect
-        policy.blockNewTools = true
-        policy.blockedNewToolsAgents = [.codex]
         try policyStore.save(policy)
 
         let lease = try AppLivenessLease.acquire(rootDirectory: tempRoot)
         XCTAssertTrue(AppLivenessLock.isAppLive(in: tempRoot))
 
-        // Quit: hooks removed across all agents, emergency stop cleared, liveness lock released, Protect preference kept
+        // Quit: hooks removed across all agents, liveness lock released, Protect preference kept
         try HookLifecycleCoordinator.suspendOnQuit(
             installer: installer,
             guardPolicyStore: policyStore,
@@ -408,8 +480,6 @@ final class StageDEnforcementAndControlTests: XCTestCase {
         XCTAssertEqual(installer.status(for: .antigravity), .notInstalled)
         let afterQuitPolicy = policyStore.load()
         XCTAssertEqual(afterQuitPolicy.mode, .protect)
-        XCTAssertFalse(afterQuitPolicy.blockNewTools)
-        XCTAssertTrue(afterQuitPolicy.blockedNewToolsAgents.isEmpty)
 
         // Relaunch: acquires live lock and restores previously active integrations cleanly
         try policyStore.setHooksDisabled(true, for: .codex)
@@ -514,27 +584,15 @@ final class StageDEnforcementAndControlTests: XCTestCase {
         XCTAssertTrue(policyStore.areHooksDisabled(for: .codex))
     }
 
-    func testAntigravityEmergencyStopReportsUnverifiedBlockingCoverage() throws {
+    func testStopAgentWithNoLiveProcessesCompletesCleanlyWithoutBlockingPolicy() throws {
         let installer = try makeInstaller()
         try installer.install(for: .antigravity)
         XCTAssertTrue(installer.status(for: .antigravity).isInstalled)
-        XCTAssertEqual(installer.status(for: .antigravity, requiresPreToolHook: true), .installed)
-        let plan = ProcessControl.buildPlan(scope: .emergencyStopAgent, agent: .antigravity, snapshots: [:])
-        let policyStore = GuardPolicyStore(rootDirectory: tempRoot)
-        let lease = try AppLivenessLease.acquire(rootDirectory: tempRoot)
-        let result = ProcessControl.executePlan(plan, policyStore: policyStore, livenessLease: lease, installer: installer)
-        XCTAssertTrue(policyStore.load().isNewToolsBlocked(for: .antigravity))
-        XCTAssertTrue(result.emergencyPolicySaved)
-        XCTAssertNotNil(result.blockCoverageMessage)
-        XCTAssertFalse(result.isFullyStopped)
+        let plan = ProcessControl.buildPlan(scope: .stopAgent, agent: .antigravity, snapshots: [:])
+        let result = ProcessControl.executePlan(plan)
+        XCTAssertTrue(result.isFullyStopped)
         XCTAssertTrue(result.terminatedPIDs.isEmpty)
-
-        lease.release()
-        try policyStore.update { $0.blockedNewToolsAgents.removeAll() }
-        let afterQuit = ProcessControl.executePlan(plan, policyStore: policyStore, livenessLease: lease, installer: installer)
-        XCTAssertFalse(afterQuit.emergencyPolicySaved)
-        XCTAssertNotNil(afterQuit.blockErrorMessage)
-        XCTAssertFalse(policyStore.load().isNewToolsBlocked(for: .antigravity))
+        XCTAssertFalse(GuardPolicyStore(rootDirectory: tempRoot).load().hasBlockedSessions)
     }
 
     private func makeInstaller() throws -> IntegrationInstaller {

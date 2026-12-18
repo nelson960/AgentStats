@@ -34,7 +34,10 @@ public final class JournalStore: @unchecked Sendable {
         }
     }
 
-    public func prune(retentionDays: Int = 7, maxTotalBytes: UInt64 = 128 * 1024 * 1024) {
+    public static let defaultRetentionDays = 30
+    public static let defaultMaxTotalBytes: UInt64 = 512 * 1024 * 1024
+
+    public func prune(retentionDays: Int = defaultRetentionDays, maxTotalBytes: UInt64 = defaultMaxTotalBytes) {
         Self.pruneDirectory(directoryURL, retentionDays: retentionDays, maxTotalBytes: maxTotalBytes)
     }
 
@@ -51,7 +54,12 @@ public final class JournalStore: @unchecked Sendable {
         }
     }
 
-    public static func pruneDirectory(_ directory: URL, retentionDays: Int = 7, maxTotalBytes: UInt64? = 128 * 1024 * 1024) {
+    public static func pruneDirectory(
+        _ directory: URL,
+        retentionDays: Int = defaultRetentionDays,
+        maxAge: TimeInterval? = nil,
+        maxTotalBytes: UInt64? = defaultMaxTotalBytes
+    ) {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(
             at: directory,
@@ -61,7 +69,8 @@ public final class JournalStore: @unchecked Sendable {
             return
         }
 
-        let cutoff = Date().addingTimeInterval(-Double(max(1, retentionDays)) * 86_400)
+        let ageSeconds = maxAge ?? Double(max(1, retentionDays)) * 86_400
+        let cutoff = Date().addingTimeInterval(-ageSeconds)
         var surviving: [(url: URL, modified: Date, size: UInt64)] = []
 
         for url in files where url.pathExtension == "jsonl" {

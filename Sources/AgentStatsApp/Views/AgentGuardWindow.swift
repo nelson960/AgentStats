@@ -2,80 +2,95 @@ import SwiftUI
 import AppKit
 import AgentStatsCore
 
-enum GuardWindowTab: String, CaseIterable {
-    case incidents = "Incidents"
-    case activity = "Activity Log"
-}
-
-struct GuardSessionLink: Equatable {
-    let agent: AgentKind
-    let sessionID: String
-}
-
 struct AgentGuardWindow: View {
     @ObservedObject var model: AgentStatsModel
     @State private var showingProtectConfirm = false
     @State private var showingRules = false
     @State private var selectedRuleID: String?
     @State private var activitySession: GuardSessionLink?
+    @State private var windowVisible = false
 
     var body: some View {
         VStack(spacing: 0) {
-            protectionToolbar
-            Divider()
+            if windowVisible {
+                protectionToolbar
+                Divider()
+            }
 
             ZStack {
-                IncidentsView(
+                SessionsView(
                     model: model,
-                    onShowRule: openRules,
-                    onShowSession: { link in
+                    isPresented: windowVisible && model.guardTab == .sessions,
+                    onOpenActivity: { link in
                         activitySession = link
                         model.guardTab = .activity
+                    },
+                    onOpenIncident: { incidentID in
+                        model.guardIncidentTarget = incidentID
+                        model.guardTab = .incidents
                     }
                 )
-                .guardTabVisibility(model.guardTab == .incidents)
 
-                ActivityLogView(model: model, sessionLink: $activitySession) { incidentID in
+                IncidentsView(
+                    model: model,
+                    isPresented: windowVisible && model.guardTab == .incidents,
+                    onShowRule: openRules,
+                    onShowSession: { link in
+                        model.openSessionInGuard(agent: link.agent, sessionID: link.sessionID, detailTab: link.detailTab)
+                    }
+                )
+
+                ActivityLogView(model: model, isPresented: windowVisible && model.guardTab == .activity, sessionLink: $activitySession) { incidentID in
                     model.guardIncidentTarget = incidentID
                     model.guardTab = .incidents
                 }
-                .guardTabVisibility(model.guardTab == .activity)
             }
 
-            Divider()
-            statusBar
+            if windowVisible {
+                Divider()
+                statusBar
+            }
         }
         .frame(minWidth: 760, minHeight: 480)
-        .background(Color(nsColor: .windowBackgroundColor))
-        .onAppear { model.refreshSecurityState() }
+        .background(.background)
+        .preferredColorScheme(model.effectiveColorScheme)
+        .background(WindowVisibilityObserver { visible in
+            windowVisible = visible
+            model.setGuardWindowOpen(visible)
+            if visible { model.refreshSystemAppearance() }
+        })
+        .onDisappear { model.setGuardWindowOpen(false) }
         .alert("Enable Protect Mode?", isPresented: $showingProtectConfirm) {
             Button("Enable Protect", role: .destructive) { model.setGuardMode(.protect) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Protect mode can deny supported pre-execution tool requests that match enabled Block rules.")
+            Text("Protect blocks supported pre-execution requests. With Endpoint Security enabled, macOS can also enforce core file and process protection while AgentStats is closed.")
         }
         .sheet(isPresented: $showingRules) {
             ProtectionRulesSheet(model: model, selectedRuleID: $selectedRuleID)
         }
-        .sheet(item: $model.pendingStopPlan) { plan in
+        .sheet(item: guardStopPlanBinding) { plan in
             StopConfirmationSheet(
                 plan: plan,
                 onConfirm: { model.executePendingStopPlan(forceKill: $0) },
-                onCancel: { model.pendingStopPlan = nil }
+                onCancel: { model.cancelPendingStopPlan() }
             )
         }
     }
 
-    private var hasEmergencyBlock: Bool {
-        model.guardPolicy.hasEmergencyBlock
+    private var guardStopPlanBinding: Binding<ProcessStopPlan?> {
+        Binding(
+            get: { model.pendingStopTarget == .guardWindow ? model.pendingStopPlan : nil },
+            set: { if $0 == nil { model.cancelPendingStopPlan() } }
+        )
     }
 
     private var protectionToolbar: some View {
         let policy = model.guardPolicy
         return HStack(spacing: 12) {
-            Image(systemName: hasEmergencyBlock ? "exclamationmark.shield" : "checkmark.shield")
+            Image(systemName: "checkmark.shield")
                 .font(.system(size: 25, weight: .light))
-                .foregroundStyle(hasEmergencyBlock ? Color.orange : Color.secondary)
+                .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -115,14 +130,12 @@ struct AgentGuardWindow: View {
             Button("Rules") { openRules() }
 
             Menu {
-                Button(policy.isMonitoringPaused ? "Resume Monitoring" : "Pause Monitoring") {
-                    model.setMonitoringPaused(!policy.isMonitoringPaused)
+                if policy.mode == .protect {
+                    Button(policy.isProtectionPaused ? "Resume Guard Blocking" : "Pause Guard Blocking…") {
+                        model.setProtectionPaused(!policy.isProtectionPaused)
+                    }
                 }
-                Button(policy.areNotificationsMuted ? "Unmute Notifications" : "Mute Notifications") {
-                    model.setNotificationsMuted(!policy.areNotificationsMuted)
-                }
-
-                if policy.mode == .protect || hasEmergencyBlock {
+                if policy.mode == .protect {
                     Picker(
                         "Protection Failure",
                         selection: Binding(
@@ -134,11 +147,17 @@ struct AgentGuardWindow: View {
                             Text(mode.displayName).tag(mode)
                         }
                     }
+                    Divider()
                 }
-
+                Button(policy.isMonitoringPaused ? "Resume Monitoring" : "Pause Monitoring") {
+                    model.setMonitoringPaused(!policy.isMonitoringPaused)
+                }
+                Button(policy.areNotificationsMuted ? "Unmute Notifications" : "Mute Notifications") {
+                    model.setNotificationsMuted(!policy.areNotificationsMuted)
+                }
                 Divider()
-                Button("Emergency Stop All…", role: .destructive) {
-                    model.prepareStopPlan(scope: .emergencyStopAll)
+                Button("Stop All Agents…", role: .destructive) {
+                    model.prepareStopPlan(scope: .stopAll, target: .guardWindow)
                 }
             } label: {
                 Label("Guard controls", systemImage: "ellipsis.circle")
@@ -151,38 +170,55 @@ struct AgentGuardWindow: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(.bar)
     }
 
     private var protectionStatus: String {
-        if hasEmergencyBlock { return "Emergency block requested" }
+        if model.guardPolicy.mode == .protect && model.guardPolicy.isProtectionPaused { return "Blocking paused" }
         if model.guardPolicy.isMonitoringPaused { return "Monitoring paused" }
         switch model.guardPolicy.mode {
         case .monitor: return "Monitoring active"
-        case .warn: return "Warnings active"
         case .protect: return "Protect mode"
         }
     }
 
     private var protectionSummary: String {
-        if hasEmergencyBlock || (model.guardPolicy.mode == .protect && !model.guardPolicy.isMonitoringPaused) {
-            if !model.hookEnforcementAvailable { return "Hook enforcement unavailable" }
-            if protectedAgents.isEmpty { return "No verified blocking hook configuration" }
-            return "Blocking hooks configured · session unverified"
+        let coverage = model.coverageTruth
+        let controller = model.extensionController
+        let osNote: String
+        let networkNote = model.networkDestinationBlockingActive ? "destination blocking active" : "network observation active"
+        switch (controller.isEndpointSecurityActive, controller.isNetworkFilterActive) {
+        case (true, true): osNote = model.networkDestinationBlockingActive ? "ES observation · \(networkNote)" : "ES/NE observation active"
+        case (true, false): osNote = "ES observation active"
+        case (false, true): osNote = networkNote
+        case (false, false): osNote = "Process/socket observation"
         }
-        if model.guardPolicy.isMonitoringPaused { return "Guard rules are paused" }
+        let sessionNote = model.guardPolicy.hasSessionRestrictions ? " · session restrictions configured" : ""
+        if model.guardPolicy.globalProtectionActive {
+            if controller.isEndpointSecurityActive && controller.esSnapshot?.authorizationActive == true {
+                let scope = controller.esSnapshot?.processAuthorizationActive == true ? "core file & process protection" : "core file protection"
+                return (protectedAgents.isEmpty ? "macOS \(scope) active · \(osNote)" : "Hook blocking + macOS \(scope) · \(osNote)") + sessionNote
+            }
+            if !model.hookEnforcementAvailable { return "Hook enforcement unavailable · \(osNote)" + sessionNote }
+            if protectedAgents.isEmpty { return "No ready blocking hooks · \(osNote)" + sessionNote }
+            if coverage.osEnforcementAvailable { return "Hook and system blocking active" }
+            let monNote = model.guardPolicy.isMonitoringPaused ? " · passive alerts paused" : ""
+            return "Blocking via agent hooks\(monNote) · \(osNote)" + sessionNote
+        }
+        if model.guardPolicy.mode == .protect && model.guardPolicy.isProtectionPaused { return "Rule blocking paused" + sessionNote }
+        if model.guardPolicy.isMonitoringPaused { return "Passive observation & alerts paused" + sessionNote }
         if !model.integrations.contains(where: { $0.hookStatus.isInstalled }) {
-            return "Passive observation · no healthy hooks"
+            return "Passive observation · no healthy hooks · \(osNote)" + sessionNote
         }
-        return model.guardPolicy.mode.summary
+        return "\(model.guardPolicy.mode.summary) · \(osNote)" + sessionNote
     }
 
     private var protectedAgents: [AgentKind] {
-        model.configuredBlockingAgents.filter { !hasEmergencyBlock || model.guardPolicy.isNewToolsBlocked(for: $0) }
+        model.configuredBlockingAgents
     }
 
     private var protectionCoverageHelp: String {
-        guard (hasEmergencyBlock || model.guardPolicy.mode == .protect), !protectedAgents.isEmpty else {
+        guard model.guardPolicy.mode == .protect, !protectedAgents.isEmpty else {
             return protectionSummary
         }
         let agents = protectedAgents.map(\.displayName).joined(separator: ", ")
@@ -191,31 +227,36 @@ struct AgentGuardWindow: View {
 
     private var statusBar: some View {
         HStack(spacing: 6) {
+            let degraded = model.monitoringDegradationNotice
             Circle()
-                .fill(hasEmergencyBlock ? Color.orange : (model.guardPolicy.isMonitoringPaused ? Color.secondary : Color.green))
+                .fill(model.guardPolicy.isMonitoringPaused ? Color.secondary : (degraded != nil ? Color.orange : Color.green))
                 .frame(width: 6, height: 6)
                 .accessibilityHidden(true)
             Text(model.guardPolicy.isMonitoringPaused ? "Monitoring paused" : "Local monitoring")
-            if hasEmergencyBlock {
-                Text("· Emergency block requested")
+            if let degraded {
+                Text("· \(degraded.title)")
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .help(degraded.detail)
+                if degraded.canDismissDrops {
+                    Button("Dismiss") {
+                        model.acknowledgeOSDropWarnings()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption2)
+                }
             }
             if model.guardPolicy.areNotificationsMuted {
                 Text("· Notifications muted")
             }
-            if hasEmergencyBlock {
-                Button("Clear Emergency Block") { model.clearEmergencyBlock(agent: nil) }
-                    .buttonStyle(.link)
-            }
-            if let error = model.lastStopResult?.blockErrorMessage
-                ?? (hasEmergencyBlock ? model.lastStopResult?.blockCoverageMessage : nil)
-                ?? model.lastErrorMessage {
+            if let error = model.lastErrorMessage {
                 Text(error)
                     .lineLimit(1)
                     .foregroundStyle(.red)
                     .help(error)
             }
             Spacer()
-            Text("7-day history")
+            Text("\(model.preferences.detailedRetentionDays)-day history")
         }
         .font(.caption)
         .foregroundStyle(.secondary)
@@ -226,14 +267,5 @@ struct AgentGuardWindow: View {
     private func openRules(_ ruleID: String? = nil) {
         if let ruleID { selectedRuleID = ruleID }
         showingRules = true
-    }
-}
-
-private extension View {
-    func guardTabVisibility(_ isVisible: Bool) -> some View {
-        opacity(isVisible ? 1 : 0)
-            .disabled(!isVisible)
-            .allowsHitTesting(isVisible)
-            .accessibilityHidden(!isVisible)
     }
 }

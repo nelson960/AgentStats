@@ -49,6 +49,20 @@ if [ "${REQUIRE_NOTARIZATION:-0}" = "1" ]; then
     echo "Error: Public releases require arm64 and x86_64 slices in the app and the hook helper." >&2
     exit 1
   fi
+  for extension in endpoint-security network-filter; do
+    ext_bundle="$APP_BUNDLE/Contents/Library/SystemExtensions/com.agentstats.app.$extension.systemextension"
+    if [ ! -f "$ext_bundle/Contents/Info.plist" ]; then
+      echo "Error: Public releases must include the $extension system extension." >&2
+      exit 1
+    fi
+    ext_binary="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$ext_bundle/Contents/Info.plist")"
+    if [ "$(sorted_archs "$ext_bundle/Contents/MacOS/$ext_binary")" != "$ARCHS_RAW" ]; then
+      echo "Error: The $extension system extension must include both supported architectures." >&2
+      exit 1
+    fi
+    codesign --verify --deep --strict --all-architectures "$ext_bundle"
+  done
+  codesign --verify --deep --strict --all-architectures "$APP_BUNDLE"
 fi
 
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/agentstats-release.XXXXXX")"

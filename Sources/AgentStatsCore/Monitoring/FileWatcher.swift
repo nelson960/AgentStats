@@ -9,6 +9,7 @@ public final class JSONLTailer: @unchecked Sendable {
     private let queueKey = DispatchSpecificKey<UUID>()
     private let queueID = UUID()
     private let onLines: @Sendable ([String]) -> Void
+    private let onBatch: (@Sendable ([String], UInt64, UInt64) -> Void)?
     private let onDiscardedLines: @Sendable (Int) -> Void
     private let maxLineBytes = 4 * 1024 * 1024
     private let readCoalescingDelay: DispatchTimeInterval
@@ -19,11 +20,17 @@ public final class JSONLTailer: @unchecked Sendable {
     private var fileSource: DispatchSourceFileSystemObject?
     private var directorySource: DispatchSourceFileSystemObject?
     private var parentRetry: DispatchWorkItem?
+    private let startFromBeginning: Bool
+    private let initialOffset: UInt64
+    private let initialInode: UInt64?
+    private var hasAttachedInitial = false
+    private var currentInode: UInt64 = 0
     private var offset: UInt64 = 0
+    private var lastNewlineOffset: UInt64 = 0
     private var trailingPartial = Data()
     private var isStopped = false
 
-    public init(
+    public convenience init(
         fileURL: URL,
         startFromBeginning: Bool = true,
         queue: DispatchQueue = DispatchQueue(label: "com.agentstats.filetailer", qos: .userInitiated),
@@ -31,18 +38,41 @@ public final class JSONLTailer: @unchecked Sendable {
         onDiscardedLines: @escaping @Sendable (Int) -> Void = { _ in },
         onLines: @escaping @Sendable ([String]) -> Void
     ) {
+        self.init(
+            fileURL: fileURL,
+            startFromBeginning: startFromBeginning,
+            initialOffset: 0,
+            initialInode: nil,
+            queue: queue,
+            readCoalescingDelay: readCoalescingDelay,
+            onDiscardedLines: onDiscardedLines,
+            onLines: onLines,
+            onBatch: nil
+        )
+    }
+
+    public init(
+        fileURL: URL,
+        startFromBeginning: Bool = true,
+        initialOffset: UInt64 = 0,
+        initialInode: UInt64? = nil,
+        queue: DispatchQueue = DispatchQueue(label: "com.agentstats.filetailer", qos: .userInitiated),
+        readCoalescingDelay: DispatchTimeInterval = .nanoseconds(0),
+        onDiscardedLines: @escaping @Sendable (Int) -> Void = { _ in },
+        onLines: @escaping @Sendable ([String]) -> Void = { _ in },
+        onBatch: (@Sendable ([String], UInt64, UInt64) -> Void)? = nil
+    ) {
         self.fileURL = fileURL
+        self.startFromBeginning = startFromBeginning
+        self.initialOffset = initialOffset
+        self.initialInode = initialInode
         self.queue = queue
         self.onLines = onLines
+        self.onBatch = onBatch
         self.onDiscardedLines = onDiscardedLines
         self.readCoalescingDelay = readCoalescingDelay
         if queue.getSpecific(key: queueKey) == nil {
             queue.setSpecific(key: queueKey, value: queueID)
-        }
-        if !startFromBeginning,
-           let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
-           let size = attrs[.size] as? NSNumber {
-            self.offset = size.uint64Value
         }
     }
 
@@ -123,6 +153,8 @@ public final class JSONLTailer: @unchecked Sendable {
             readNewBytes()
             tearDownFileSource()
             offset = 0
+            lastNewlineOffset = 0
+            currentInode = 0
             trailingPartial.removeAll()
             discardingOversizedLine = false
         }
@@ -135,6 +167,17 @@ public final class JSONLTailer: @unchecked Sendable {
             return
         }
         fileDescriptor = fd
+        currentInode = UInt64(info.st_ino)
+        if !hasAttachedInitial {
+            hasAttachedInitial = true
+            let size = UInt64(max(0, info.st_size))
+            if initialOffset > 0 && (initialInode == nil || initialInode == currentInode) && size >= initialOffset {
+                offset = initialOffset
+            } else if !startFromBeginning {
+                offset = size
+            }
+            lastNewlineOffset = offset
+        }
 
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
@@ -174,6 +217,7 @@ public final class JSONLTailer: @unchecked Sendable {
         if endOffset < offset {
             // File was truncated or recreated
             offset = 0
+            lastNewlineOffset = 0
             trailingPartial.removeAll()
             discardingOversizedLine = false
         }
@@ -181,18 +225,25 @@ public final class JSONLTailer: @unchecked Sendable {
 
         do {
             try handle.seek(toOffset: offset)
-            while offset < endOffset {
-                let length = Int(min(endOffset - offset, 256 * 1024))
-                guard let chunk = try handle.read(upToCount: length), !chunk.isEmpty else { break }
-                offset += UInt64(chunk.count)
-                emitCompleteLines(from: chunk)
+            var keepReading = true
+            while keepReading && offset < endOffset {
+                try autoreleasepool {
+                    let length = Int(min(endOffset - offset, 256 * 1024))
+                    guard let chunk = try handle.read(upToCount: length), !chunk.isEmpty else {
+                        keepReading = false
+                        return
+                    }
+                    let chunkStartOffset = offset
+                    offset += UInt64(chunk.count)
+                    emitCompleteLines(from: chunk, chunkStartOffset: chunkStartOffset)
+                }
             }
         } catch {
             onDiscardedLines(1)
         }
     }
 
-    private func emitCompleteLines(from chunk: Data) {
+    private func emitCompleteLines(from chunk: Data, chunkStartOffset: UInt64) {
         var lines: [String] = []
         var discarded = 0
         var start = chunk.startIndex
@@ -208,7 +259,7 @@ public final class JSONLTailer: @unchecked Sendable {
                     trailingPartial.append(chunk[start..<end])
                 }
             }
-            if delimiter != nil {
+            if let delimiter {
                 if !discardingOversizedLine && !trailingPartial.isEmpty {
                     if let text = String(data: trailingPartial, encoding: .utf8) {
                         lines.append(text)
@@ -216,13 +267,17 @@ public final class JSONLTailer: @unchecked Sendable {
                         discarded += 1
                     }
                 }
+                lastNewlineOffset = chunkStartOffset + UInt64(chunk.distance(from: chunk.startIndex, to: chunk.index(after: delimiter)))
                 trailingPartial.removeAll(keepingCapacity: true)
                 discardingOversizedLine = false
             }
             start = delimiter == nil ? end : chunk.index(after: end)
         }
         if discarded > 0 { onDiscardedLines(discarded) }
-        if !lines.isEmpty { onLines(lines) }
+        if !lines.isEmpty || discarded > 0 {
+            if !lines.isEmpty { onLines(lines) }
+            onBatch?(lines, lastNewlineOffset, currentInode)
+        }
     }
 
     private func tearDownFileSource() {
@@ -247,6 +302,9 @@ public final class DirectoryJSONLMonitor: @unchecked Sendable {
     private let onLines: @Sendable (URL, [String], Bool) -> Void
 
     private var tailers: [URL: JSONLTailer] = [:]
+    private var resumedFiles: [URL: Date] = [:]
+    private let attachmentLock = NSLock()
+    private var attachedFiles: Set<URL> = []
     private var dirSource: DispatchSourceFileSystemObject?
     private var pendingTimer: DispatchSourceTimer?
     private var isStopped = false
@@ -288,12 +346,26 @@ public final class DirectoryJSONLMonitor: @unchecked Sendable {
                 tailer.stop()
             }
             self.tailers.removeAll()
+            self.attachmentLock.withLock { self.attachedFiles.removeAll() }
         }
         if DispatchQueue.getSpecific(key: queueKey) == queueID {
             performStop()
         } else {
             queue.sync(execute: performStop)
         }
+    }
+
+    /// Adds older rollouts that have been modified today. Their file dates, rather than
+    /// the original date directory, determine whether their current activity is live.
+    @discardableResult
+    func updateResumedFiles(_ files: [(url: URL, modified: Date)]) -> Set<URL> {
+        queue.async { [weak self] in
+            guard let self, !self.isStopped else { return }
+            self.resumedFiles = Dictionary(files.map { ($0.url, $0.modified) }, uniquingKeysWith: max)
+            self.scanAndAttach()
+        }
+        // Never wait for a tailer on the collector's ingestion worker.
+        return attachmentLock.withLock { attachedFiles }
     }
 
     private func watchDirectory() {
@@ -366,7 +438,7 @@ public final class DirectoryJSONLMonitor: @unchecked Sendable {
 
     private func scanAndAttach() {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
-        let files = ([directoryURL] + previousDirectories).flatMap { directory -> [(url: URL, modified: Date, archived: Bool)] in
+        let directoryFiles = ([directoryURL] + previousDirectories).flatMap { directory -> [(url: URL, modified: Date, archived: Bool)] in
             let contents = (try? FileManager.default.contentsOfDirectory(
                 at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
             )) ?? []
@@ -375,20 +447,27 @@ public final class DirectoryJSONLMonitor: @unchecked Sendable {
                       properties.isRegularFile == true, let modified = properties.contentModificationDate else { return nil }
                 return (url, modified, directory != directoryURL)
             }
-        }.sorted {
-            if $0.modified != $1.modified { return $0.modified > $1.modified }
-            return $0.url.path > $1.url.path
         }
-        let desired = Dictionary(files.prefix(128).map { ($0.url, $0.archived) }, uniquingKeysWith: { $0 && $1 })
+        var files = Dictionary(directoryFiles.map { ($0.url, (modified: $0.modified, archived: $0.archived)) }, uniquingKeysWith: { lhs, rhs in
+            (max(lhs.modified, rhs.modified), lhs.archived && rhs.archived)
+        })
+        for (url, modified) in resumedFiles where files[url] == nil {
+            files[url] = (modified, url.deletingLastPathComponent() != directoryURL)
+        }
+        let desired = Dictionary(uniqueKeysWithValues: files.sorted {
+            if $0.value.modified != $1.value.modified { return $0.value.modified > $1.value.modified }
+            return $0.key.path > $1.key.path
+        }.prefix(128).map { ($0.key, $0.value.archived) })
         for url in tailers.keys.filter({ desired[$0] == nil }) {
             tailers.removeValue(forKey: url)?.stop()
         }
         for (url, archived) in desired where tailers[url] == nil {
-            let tailer = JSONLTailer(fileURL: url, startFromBeginning: true) { [weak self] lines in
+            let tailer = JSONLTailer(fileURL: url, startFromBeginning: true, onLines: { [weak self] lines in
                 self?.onLines(url, lines, archived)
-            }
+            })
             tailers[url] = tailer
             tailer.start()
         }
+        attachmentLock.withLock { attachedFiles = Set(tailers.keys) }
     }
 }

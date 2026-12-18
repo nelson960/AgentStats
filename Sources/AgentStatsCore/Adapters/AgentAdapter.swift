@@ -86,6 +86,26 @@ public enum AdapterHelpers {
         stringValue(input, keys: ["command", "CommandLine", "cmd", "script"])
     }
 
+    static func canonicalCodexFallbackSessionID(fromFilename stem: String) -> String {
+        if stem.hasPrefix("rollout-"), stem.count > 36 {
+            let suffix = String(stem.suffix(36))
+            if UUID(uuidString: suffix) != nil {
+                return suffix
+            }
+        }
+        return stem
+    }
+
+    static func normalizePath(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.hasPrefix("file://"), let url = URL(string: trimmed), url.isFileURL, !url.path.isEmpty {
+            return url.path
+        }
+        return trimmed
+    }
+
     public static func parseISO8601(_ value: String?) -> Date? {
         guard let value, !value.isEmpty else { return nil }
         return try? SpoolPaths.parseTimestamp(value)

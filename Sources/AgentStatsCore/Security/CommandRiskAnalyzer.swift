@@ -56,11 +56,22 @@ public enum CommandRiskAnalyzer {
         var findings: [CommandRiskFinding] = []
         var operationsByPath: [String: Set<RuleOperation>] = [:]
         var paths: [String] = []
-        var primaryOperation: RuleOperation = .execute
+        var sawDelete = false
+        var sawWrite = false
+        var sawNetwork = false
+        var sawExecute = false
+        var sawRead = false
 
         func record(_ path: String, operation: RuleOperation) {
             if operationsByPath[path] == nil { paths.append(path) }
             operationsByPath[path, default: []].insert(operation)
+            switch operation {
+            case .delete: sawDelete = true
+            case .write: sawWrite = true
+            case .network: sawNetwork = true
+            case .execute, .mcp, .process: sawExecute = true
+            case .read: sawRead = true
+            }
         }
 
         func inspect(_ raw: String, depth: Int) {
@@ -130,7 +141,18 @@ public enum CommandRiskAnalyzer {
                     segmentPaths.append(path)
                     record(path, operation: pathOperation)
                 }
-                if primaryOperation == .execute { primaryOperation = operation }
+                switch operation {
+                case .delete: sawDelete = true
+                case .write: sawWrite = true
+                case .network: sawNetwork = true
+                case .execute, .mcp, .process:
+                    if redirects.contains(where: { tokens[$0 - 1] != "<" }) {
+                        sawWrite = true
+                    } else {
+                        sawExecute = true
+                    }
+                case .read: sawRead = true
+                }
 
                 let candidates = [
                     detectDestructiveCommand(executable: executable, tokens: tokens, rawLower: lower),
@@ -156,6 +178,11 @@ public enum CommandRiskAnalyzer {
         }
 
         inspect(trimmed, depth: 0)
+        let primaryOperation: RuleOperation = sawDelete ? .delete
+            : (sawWrite ? .write
+            : (sawNetwork ? .network
+            : (sawExecute ? .execute
+            : (sawRead ? .read : .execute))))
         return CommandRiskAnalysis(
             findings: findings,
             referencedPaths: paths,
@@ -311,12 +338,27 @@ public enum CommandRiskAnalyzer {
         let deleteBins: Set<String> = ["rm", "rmdir", "unlink", "srm"]
         if deleteBins.contains(executable) { return .delete }
 
-        let writeBins: Set<String> = ["cp", "mv", "tee", "touch", "mkdir", "chmod", "chown", "sed", "install", "truncate"]
-        if writeBins.contains(executable) && !(executable == "sed" && !tokens.contains(where: { $0.hasPrefix("-i") })) {
+        if executable == "sed" {
+            let mutating = tokens.contains { $0.hasPrefix("-i") || $0.hasPrefix("--in-place") }
+            return mutating ? .write : .read
+        }
+
+        let writeBins: Set<String> = ["cp", "mv", "tee", "touch", "mkdir", "chmod", "chown", "install", "truncate"]
+        if writeBins.contains(executable) {
             return .write
         }
 
-        let readBins: Set<String> = ["sed", "cat", "head", "tail", "less", "more", "grep", "rg", "awk", "jq", "base64", "openssl", "security", "tar", "zip", "scp", "rsync"]
+        if executable == "git", isReadOnlyGitInvocation(tokens: tokens) {
+            return .read
+        }
+
+        let readBins: Set<String> = [
+            "cat", "head", "tail", "less", "more", "grep", "rg", "awk", "jq",
+            "base64", "openssl", "security", "tar", "zip", "scp", "rsync",
+            "ls", "stat", "file", "wc", "pwd", "which", "du", "df",
+            "readlink", "realpath", "dirname", "basename", "uname", "whoami", "id",
+            "echo", "printf"
+        ]
         if readBins.contains(executable) {
             return .read
         }
@@ -325,6 +367,29 @@ public enum CommandRiskAnalyzer {
             return .network
         }
         return .execute
+    }
+
+    private static func isReadOnlyGitInvocation(tokens: [String]) -> Bool {
+        var i = 1
+        while i < tokens.count {
+            let t = tokens[i]
+            if ["-C", "-c", "--git-dir", "--work-tree", "--namespace"].contains(t) {
+                i += 2
+                continue
+            }
+            if t.hasPrefix("-") {
+                i += 1
+                continue
+            }
+            let readSubcommands: Set<String> = ["status", "diff", "log", "show", "rev-parse", "ls-files", "describe"]
+            if readSubcommands.contains(t) { return true }
+            if t == "branch" {
+                let mutating = tokens.dropFirst(i + 1).contains { ["-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy"].contains($0) }
+                return !mutating
+            }
+            return false
+        }
+        return false
     }
 
     private static func pathOption(executable: String, tokens: [String], index: Int) -> (String, RuleOperation)? {

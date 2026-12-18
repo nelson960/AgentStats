@@ -18,6 +18,10 @@ public enum SecureStorage {
         root.appendingPathComponent("journal", isDirectory: true)
     }
 
+    public static func backupsDirectory(root: URL = defaultRootDirectory()) -> URL {
+        root.appendingPathComponent("backups", isDirectory: true)
+    }
+
     public static func exceptionsDirectory(root: URL = defaultRootDirectory()) -> URL {
         root.appendingPathComponent("exceptions", isDirectory: true)
     }

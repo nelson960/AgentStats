@@ -163,4 +163,54 @@ final class IntegrationInstallerTests: XCTestCase {
         XCTAssertEqual(newInstaller.status(for: .codex), .notInstalled)
         XCTAssertEqual(newInstaller.status(for: .antigravity), .notInstalled)
     }
+
+    func testAutoInstallDetectedHooksRespectsExplicitOptOutAndDetectsCodexReadiness() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory
+            .appendingPathComponent("agentstats-autoinstall-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        try fm.createDirectory(at: tmpRoot.appendingPathComponent(".claude"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: tmpRoot.appendingPathComponent(".codex"), withIntermediateDirectories: true)
+
+        let suiteName = "agentstats.test.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let preferences = ActivityPreferences(defaults: defaults)
+        preferences.saveDisabledHookAgents([.claudeCode])
+
+        let installer = IntegrationInstaller(
+            homeDirectory: tmpRoot,
+            forwarderPath: "/Users/developer/Applications/AgentStats.app/Contents/MacOS/event-forwarder"
+        )
+        let policyStore = GuardPolicyStore(rootDirectory: tmpRoot.appendingPathComponent("guard-state"))
+
+        let installed = try HookLifecycleCoordinator.ensureDetectedHooksInstalled(
+            installer: installer,
+            guardPolicyStore: policyStore,
+            preferences: preferences
+        )
+        XCTAssertEqual(installed, [.codex])
+        XCTAssertEqual(installer.status(for: .claudeCode), .notInstalled)
+        XCTAssertEqual(installer.status(for: .codex), .installed)
+        XCTAssertEqual(installer.status(for: .antigravity), .notInstalled)
+
+        // Codex config.toml checks: disabled feature flag, missing trust hash, and trusted state
+        let codexConfig = tmpRoot.appendingPathComponent(".codex/config.toml")
+        try "[features]\ncodex_hooks = false\n".write(to: codexConfig, atomically: true, encoding: .utf8)
+        XCTAssertEqual(installer.codexHookReadiness(), .featureDisabledInCodex)
+
+        try "[features]\njs_repl = false\n".write(to: codexConfig, atomically: true, encoding: .utf8)
+        XCTAssertEqual(installer.codexHookReadiness(), .needsTrustApproval)
+
+        let trustedToml = """
+        [features]
+        js_repl = false
+
+        [hooks.state."\(tmpRoot.path)/.codex/hooks.json:pre_tool_use:0:0"]
+        trusted_hash = "sha256:abc"
+        """
+        try trustedToml.write(to: codexConfig, atomically: true, encoding: .utf8)
+        XCTAssertEqual(installer.codexHookReadiness(), .ready)
+    }
 }

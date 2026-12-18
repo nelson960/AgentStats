@@ -4,10 +4,7 @@ import AgentStatsCore
 struct EventDetailView: View {
     let event: ToolEvent
     @ObservedObject var preferences: ActivityPreferences
-    let onCopy: (String) -> Void
     var compact = false
-
-    @State private var copied = false
 
     private var operation: String { event.formattedCommand?.rawRedactedCommand ?? event.summary }
 
@@ -17,26 +14,11 @@ struct EventDetailView: View {
 
             if preferences.isVisible(.operation) && !operation.isEmpty,
                !compact || event.formattedCommand != nil {
-                HStack(alignment: .top, spacing: 6) {
-                    Text(operation)
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    Button {
-                        onCopy(copyPayload)
-                        copied = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                            copied = false
-                        }
-                    } label: {
-                        Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-                            .font(.caption2)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                }
+                Text(operation)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if let args = event.argumentsSummary, !args.isEmpty, args != operation && args != event.summary,
@@ -80,6 +62,18 @@ struct EventDetailView: View {
                 detailRow(label: "Source", value: event.provenanceDescription)
             }
 
+            if let verification = event.verificationState {
+                let suffix = event.supportingObservationCount > 0 ? " (\(event.supportingObservationCount) OS)" : ""
+                if !compact || verification != .reportedOnly {
+                    detailRow(
+                        label: "Verification",
+                        value: verification.displayName + suffix
+                    )
+                }
+            } else if !compact {
+                detailRow(label: "Verification", value: OperationVerificationState.reportedOnly.displayName)
+            }
+
             if !compact && preferences.isVisible(.sessionID) {
                 detailRow(label: "Session", value: event.sessionID)
             }
@@ -92,25 +86,6 @@ struct EventDetailView: View {
     private func detailRow(label: String, value: String, valueColor: Color = .primary) -> some View {
         InspectorField(label, value, compact: true, valueColor: valueColor)
     }
-
-    private var copyPayload: String {
-        var lines: [String] = []
-        lines.append("\(event.displayTitle): \(operation)")
-        lines.append("Agent: \(event.agentName) · Tool: \(event.toolName)")
-        if let cwd = event.shortenedWorkingDirectory {
-            lines.append("Directory: \(cwd)")
-        }
-        if let duration = event.duration {
-            lines.append("Duration: \(FormatHelpers.durationPrecise(duration))")
-        }
-        if let exitCode = event.exitCode {
-            lines.append("Exit code: \(exitCode)")
-        }
-        if let err = event.errorMessage {
-            lines.append("Error: \(err)")
-        }
-        return lines.joined(separator: "\n")
-    }
 }
 
 struct ActivityOperationDetails: View {
@@ -119,7 +94,22 @@ struct ActivityOperationDetails: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             InspectorField("Tool", item.toolName)
-            InspectorField("Source", item.recordKind == .userControl ? "AgentStats action" : item.source.displayLabel)
+            InspectorField("Source", item.recordKind == .userControl ? "AgentStats action" : item.source.displayLabel(for: item.agent))
+            if let verification = item.verificationState {
+                let verifySuffix = item.supportingObservationCount > 0 ? " (\(item.supportingObservationCount) OS obs)" : ""
+                InspectorField("Verification", verification.displayName + verifySuffix)
+            }
+            if item.agentConfidence != nil || item.sessionConfidence != nil {
+                let agentLabel = item.agentConfidence?.displayName ?? "Standard"
+                let sessionLabel = item.sessionConfidence?.displayName ?? "Reported"
+                InspectorField("Attribution", "\(agentLabel) · \(sessionLabel)")
+            }
+            if let parentCall = item.parentToolCallID, !parentCall.isEmpty {
+                InspectorField("Parent call", parentCall)
+            }
+            if let bytes = item.observedByteCount, bytes > 0 {
+                InspectorField("Bytes", ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))
+            }
             if let model = item.model {
                 InspectorField("Model", model.name)
                 if let provider = model.provider { InspectorField("Provider", provider) }
@@ -138,7 +128,21 @@ struct ActivityOperationDetails: View {
             if !item.fileOperations.isEmpty {
                 Text("Affected Files").font(.subheadline.weight(.semibold))
                 ForEach(item.fileOperations) { operation in
-                    InspectorField(operation.operation.displayVerb, operation.path)
+                    let boundaryTag = operation.isOutsideWorkspace ? " [Outside workspace]" : ""
+                    InspectorField(operation.operation.displayVerb, operation.path + boundaryTag)
+                }
+            }
+
+            let extraResources = item.resources.filter { $0.resourceKind != .file || item.fileOperations.isEmpty }
+            if !extraResources.isEmpty {
+                Text("Affected Resources").font(.subheadline.weight(.semibold))
+                ForEach(extraResources) { res in
+                    let tags = [
+                        res.isOutsideWorkspace ? "Outside workspace" : nil,
+                        res.destinationClass?.displayName
+                    ].compactMap { $0 }.joined(separator: " · ")
+                    let label = tags.isEmpty ? res.resourceKey : "\(res.resourceKey) (\(tags))"
+                    InspectorField(res.resourceKind.displayName, label)
                 }
             }
 

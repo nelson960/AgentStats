@@ -3,33 +3,65 @@ import AgentStatsCore
 
 struct IncidentsView: View {
     @ObservedObject var model: AgentStatsModel
+    let isPresented: Bool
     let onShowRule: (String) -> Void
     let onShowSession: (GuardSessionLink) -> Void
 
     @State private var scope: IncidentScope = .open
     @State private var agent: AgentKind?
-    @State private var timeRange: InspectorTimeRange = .last7Days
+    @State private var timeRange: InspectorTimeRange = .last90Days
     @State private var searchText = ""
     @State private var severity: RuleSeverity?
     @State private var newestFirst = true
     @State private var showsFilters = false
     @State private var selectedID: String?
     @State private var linkedIncidentID: String?
+    @State private var loadedIncidents: [SecurityIncident] = []
+    @State private var pendingLoad: IncidentLoadKey?
+    @State private var loadTask: Task<Void, Never>?
 
-    private enum IncidentScope: String, CaseIterable {
+    private struct IncidentFilters: Equatable, Sendable {
+        let visible: Bool
+        let range: InspectorTimeRange
+        let agent: AgentKind?
+        let disabled: Set<AgentKind>
+        let scope: IncidentScope
+        let severity: RuleSeverity?
+        let search: String
+        let newestFirst: Bool
+        let linkedID: String?
+    }
+
+    private struct IncidentLoadKey: Equatable, Sendable {
+        let filters: IncidentFilters
+        let revision: UInt64
+    }
+
+    private enum IncidentScope: String, CaseIterable, Sendable {
         case open = "Open"
         case reviewed = "Reviewed"
         case all = "All incidents"
     }
 
     var body: some View {
-        let incidents = matchingIncidents
+        if isPresented { incidentContent }
+    }
+
+    @ViewBuilder
+    private var incidentContent: some View {
+        let incidents = loadedIncidents
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 GuardTabs(model: model)
                 Spacer(minLength: 10)
                 GuardSearchField(prompt: "Search incidents…", text: $searchText)
-                GuardScopeControls(agent: $agent, timeRange: $timeRange)
+                GuardScopeControls(
+                    agent: $agent,
+                    timeRange: $timeRange,
+                    enabledAgents: [.claudeCode, .codex, .antigravity].filter {
+                        !model.preferences.disabledHookAgents.contains($0)
+                    }
+                )
                     .pickerStyle(.menu)
                     .labelsHidden()
                     .fixedSize()
@@ -119,9 +151,6 @@ struct IncidentsView: View {
                 }
             }
         }
-        .onChange(of: incidents.map(\.id), initial: true) { _, ids in
-            if selectedID.map(ids.contains) != true { selectedID = ids.first }
-        }
         .onChange(of: model.guardIncidentTarget, initial: true) { _, target in
             guard let target else { return }
             linkedIncidentID = target
@@ -132,33 +161,59 @@ struct IncidentsView: View {
             selectedID = target
             model.guardIncidentTarget = nil
         }
+        .onChange(of: loadKey, initial: true) { _, key in scheduleLoad(key) }
+        .onDisappear { loadTask?.cancel(); pendingLoad = nil }
     }
 
-    private var matchingIncidents: [SecurityIncident] {
-        var incidents = model.securityIncidents
-        if let linkedIncidentID, !incidents.contains(where: { $0.id == linkedIncidentID }),
-            let linked = model.historyStore?.queryIncidents(incidentID: linkedIncidentID, limit: 1).first
-        {
-            incidents.append(linked)
-        }
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let startDate = timeRange.startDate
-        return incidents.filter { incident in
-            guard (scope != .open || incident.status == .unresolved),
-                (scope != .reviewed || incident.status != .unresolved),
-                (agent == nil || incident.agent == agent),
-                (severity == nil || incident.severity == severity),
-                incident.lastSeenAt >= startDate || incident.id == linkedIncidentID
-            else { return false }
-            return query.isEmpty
-                || [
-                    incident.title, incident.summary, incident.resourceKey ?? "", incident.agent.displayName,
-                    incident.ruleID, incident.outcome.displayName, incident.workspacePath ?? ""
-                ].contains { $0.localizedCaseInsensitiveContains(query) }
-        }
-        .sorted {
-            if $0.lastSeenAt == $1.lastSeenAt { return $0.severity > $1.severity }
-            return newestFirst ? $0.lastSeenAt > $1.lastSeenAt : $0.lastSeenAt < $1.lastSeenAt
+    private var loadKey: IncidentLoadKey {
+        IncidentLoadKey(filters: IncidentFilters(visible: isPresented, range: timeRange, agent: agent,
+            disabled: model.preferences.disabledHookAgents, scope: scope, severity: severity,
+            search: searchText.trimmingCharacters(in: .whitespacesAndNewlines), newestFirst: newestFirst, linkedID: linkedIncidentID),
+            revision: model.incidentRevision)
+    }
+
+    private func scheduleLoad(_ key: IncidentLoadKey) {
+        pendingLoad = key
+        guard loadTask == nil else { return }
+        loadTask = Task { @MainActor in
+            while !Task.isCancelled, let request = pendingLoad {
+                pendingLoad = nil
+                let filters = request.filters
+                guard filters.visible else { continue }
+                let store = model.historyStore
+                let records: [SecurityIncident] = await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .utility).async {
+                        let since = filters.range.startDate
+                        var incidents = store?.queryIncidents(status: filters.scope == .open ? .unresolved : nil, agent: filters.agent,
+                            excludingAgents: filters.disabled, since: since, limit: nil) ?? []
+                        if let id = filters.linkedID, !incidents.contains(where: { $0.id == id }),
+                           let linked = store?.queryIncidents(incidentID: id, excludingAgents: filters.disabled, limit: 1).first {
+                            incidents.append(linked)
+                        }
+                        let filtered = incidents.filter { incident in
+                            guard (filters.scope != .open || incident.status == .unresolved),
+                                  (filters.scope != .reviewed || incident.status != .unresolved),
+                                  (filters.agent == nil || incident.agent == filters.agent),
+                                  (filters.severity == nil || incident.severity == filters.severity),
+                                  incident.lastSeenAt >= since || incident.id == filters.linkedID else { return false }
+                            return filters.search.isEmpty || [incident.title, incident.summary, incident.resourceKey ?? "", incident.agent.displayName,
+                                incident.ruleID, incident.outcome.displayName, incident.workspacePath ?? ""].contains { $0.localizedCaseInsensitiveContains(filters.search) }
+                        }.sorted {
+                            if $0.lastSeenAt == $1.lastSeenAt { return $0.severity > $1.severity }
+                            return filters.newestFirst ? $0.lastSeenAt > $1.lastSeenAt : $0.lastSeenAt < $1.lastSeenAt
+                        }
+                        continuation.resume(returning: filtered)
+                    }
+                }
+                guard !Task.isCancelled else { break }
+                if filters == loadKey.filters {
+                    if loadedIncidents != records { loadedIncidents = records }
+                    if selectedID.map({ id in records.contains { $0.id == id } }) != true { selectedID = records.first?.id }
+                }
+                if pendingLoad != nil { try? await Task.sleep(for: .milliseconds(250)) }
+            }
+            loadTask = nil
+            if let pendingLoad { scheduleLoad(pendingLoad) }
         }
     }
 
@@ -166,7 +221,7 @@ struct IncidentsView: View {
         scope = .open
         searchText = ""
         agent = nil
-        timeRange = .last7Days
+        timeRange = .last90Days
         severity = nil
         newestFirst = true
     }
@@ -200,7 +255,7 @@ struct IncidentsView: View {
                     .foregroundStyle(.secondary)
 
                 HStack {
-                    Text("\(incident.agent.displayName) · \(incident.outcome.displayName)")
+                    Text("\(incident.agent.displayName) · \(incident.evidenceQuality.displayName) · \(incident.outcome.displayName)")
                         .lineLimit(1)
                     Spacer(minLength: 6)
                     Text(incident.lastSeenAt, format: .dateTime.month(.abbreviated).day().hour().minute())
@@ -241,10 +296,30 @@ private struct IncidentInspector: View {
             }
 
             InspectorOutcome(
-                label: "Action taken",
-                title: incident.actionState.displayName,
-                detail: incident.outcome.displayName
+                label: "Original decision",
+                title: incident.originalActionState.displayName,
+                detail: incident.originalOutcome.displayName
             )
+
+            if incident.permissionState != .none || !incident.retryTrail.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Permission & Retry History").font(.subheadline.weight(.semibold))
+                    InspectorField("Permission", incident.permissionState.displayName)
+                    InspectorField("Latest outcome", incident.latestOutcome.displayName)
+                    ForEach(incident.retryTrail) { step in
+                        HStack {
+                            Text(FormatHelpers.timestamp(step.attemptedAt))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Text(step.detail)
+                                .font(.caption2)
+                            Spacer()
+                            Text(step.outcome.displayName)
+                                .font(.caption2.weight(.medium))
+                        }
+                    }
+                }
+            }
 
             VStack(alignment: .leading, spacing: 5) {
                 Text("Why it was flagged").font(.subheadline.weight(.semibold))
@@ -258,6 +333,9 @@ private struct IncidentInspector: View {
             }
 
             InspectorField("Matched rule", rule?.name ?? incident.ruleID)
+            InspectorField("Category", incident.category.displayName)
+            InspectorField("Evidence", incident.evidenceQuality.displayName)
+            InspectorField("Source", incident.sourceLabel)
 
             VStack(alignment: .leading, spacing: 7) {
                 Text("Evidence & Related Activity").font(.subheadline.weight(.semibold))
@@ -285,7 +363,7 @@ private struct IncidentInspector: View {
                         .buttonStyle(.link)
                 }
                 if evidence.isEmpty {
-                    Text("No original tool request is available in local history.")
+                    Text("No supporting activity is available in local history.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else if nextEvidencePage == nil && evidence.count < incident.evidenceEventIDs.count {
@@ -295,8 +373,8 @@ private struct IncidentInspector: View {
                         .foregroundStyle(.secondary)
                 }
                 if let sessionID = incident.sessionID, !sessionID.isEmpty {
-                    Button("View Session Activity") {
-                        onShowSession(GuardSessionLink(agent: incident.agent, sessionID: sessionID))
+                    Button("Open Session in Guard ↗") {
+                        onShowSession(GuardSessionLink(agent: incident.agent, sessionID: sessionID, detailTab: .security))
                     }
                     .buttonStyle(.link)
                 }
@@ -355,12 +433,7 @@ private struct IncidentInspector: View {
 
     private func loadEvidence(after cursor: ActivityKeysetCursor? = nil) {
         let ids = Set(incident.evidenceEventIDs.map(\.uuidString))
-        guard !ids.isEmpty else {
-            evidence = []
-            nextEvidencePage = nil
-            return
-        }
-        let page = model.queryHistory(ActivityHistoryQuery(eventIDs: ids, cursor: cursor, limit: 30))
+        let page = model.queryHistory(ActivityHistoryQuery(eventIDs: ids, linkedIncidentID: incident.id, cursor: cursor, limit: 30))
         if cursor == nil {
             evidence = page.items
         } else {

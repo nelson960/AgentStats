@@ -57,6 +57,28 @@ private func readBoundedStdin(maxBytes: Int = 262_144) -> Data {
     return data
 }
 
+private func resolveHookInvokerProcess() -> Int32? {
+    var pid = getppid()
+    var visited: Set<Int32> = []
+    for _ in 0..<4 {
+        guard pid > 1, visited.insert(pid).inserted else { break }
+        var buf = [CChar](repeating: 0, count: 4096)
+        let len = proc_pidpath(pid, &buf, UInt32(buf.count))
+        let execPath = len > 0 ? String(cString: buf) : ""
+        let execName = URL(fileURLWithPath: execPath).lastPathComponent.lowercased()
+        let isShellWrapper = ["sh", "zsh", "bash", "fish"].contains(execName)
+        if !isShellWrapper && !execPath.isEmpty {
+            return pid
+        }
+        var bsd = proc_bsdinfo()
+        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize else { break }
+        pid = Int32(bsd.pbi_ppid)
+    }
+    let fallback = getppid()
+    return fallback > 1 ? fallback : nil
+}
+
 private func runForwarder() -> Int32 {
     let options = CLIOptions.parse(CommandLine.arguments)
     let stdinData = readBoundedStdin()
@@ -66,6 +88,7 @@ private func runForwarder() -> Int32 {
         hookEventHint: options.hookEvent,
         rawStdinData: stdinData,
         guardRootDirectory: options.guardRootDirectory,
+        observedProcessID: resolveHookInvokerProcess(),
         now: now
     )
 

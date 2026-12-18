@@ -18,11 +18,11 @@ struct AgentStatsApplication: App {
         }
     }()
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var model: AgentStatsModel
+    private let model: AgentStatsModel
 
     init() {
         _ = Self.instanceLease
-        _model = StateObject(wrappedValue: AgentStatsModel())
+        self.model = AgentStatsModel()
     }
 
     var body: some Scene {
@@ -32,7 +32,7 @@ struct AgentStatsApplication: App {
         MenuBarExtra {
             PopoverView(model: model)
         } label: {
-            MenuBarView(model: model)
+            MenuBarView(indicator: model.menuBarIndicator)
         }
         .menuBarExtraStyle(.window)
 
@@ -57,6 +57,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor private static var onTerminate: (() -> String?)?
     private var keyMonitor: Any?
     private var powerOffObserver: NSObjectProtocol?
+    private var themeObserver: NSObjectProtocol?
+    @MainActor private static var currentPreference: AppAppearance = .system
+
+    @MainActor
+    static func applyAppearance(_ appearance: AppAppearance, forceRedraw: Bool = false) {
+        currentPreference = appearance
+        guard let app = NSApp else { return }
+        let resolved: NSAppearance?
+        switch appearance {
+        case .system: resolved = nil
+        case .light: resolved = NSAppearance(named: .aqua)
+        case .dark: resolved = NSAppearance(named: .darkAqua)
+        }
+        if app.appearance?.name != resolved?.name {
+            app.appearance = resolved
+        }
+        for window in app.windows {
+            if window.appearance?.name != resolved?.name {
+                window.appearance = resolved
+            }
+            if forceRedraw {
+                window.viewsNeedDisplay = true
+            }
+        }
+    }
 
     @MainActor
     static func registerTerminationHandler(_ handler: @escaping () -> String?) {
@@ -81,6 +106,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor
     static func resolvedAppIcon() -> NSImage? {
         cachedAppIcon
+    }
+
+    @MainActor
+    static func showAboutPanel(appearance: AppAppearance) {
+        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.0"
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        paragraph.paragraphSpacing = 3
+
+        let credits = NSMutableAttributedString()
+        let baseAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11),
+            .foregroundColor: NSColor.secondaryLabelColor,
+            .paragraphStyle: paragraph
+        ]
+        credits.append(NSAttributedString(string: "Nelson Alex\nMIT License\n", attributes: baseAttrs))
+        if let repoURL = URL(string: "https://github.com/nelson960/AgentStats") {
+            let linkAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11),
+                .link: repoURL,
+                .paragraphStyle: paragraph
+            ]
+            credits.append(NSAttributedString(string: "GitHub", attributes: linkAttrs))
+        }
+
+        var options: [NSApplication.AboutPanelOptionKey: Any] = [
+            .applicationName: "AgentStats",
+            .applicationVersion: shortVersion,
+            .version: "",
+            .credits: credits,
+            NSApplication.AboutPanelOptionKey(rawValue: "Copyright"): ""
+        ]
+        if let icon = resolvedAppIcon() {
+            options[.applicationIcon] = icon
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(options: options)
+        applyAppearance(appearance, forceRedraw: true)
     }
 
     @MainActor
@@ -113,6 +177,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         if let icon = Self.resolvedAppIcon() {
             NSApp.applicationIconImage = icon
+        }
+
+        // Apply persisted appearance preference (System/Light/Dark) and track OS theme changes.
+        Self.applyAppearance(ActivityPreferences().appearance, forceRedraw: true)
+        themeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { _ in
+            DispatchQueue.main.async {
+                Self.applyAppearance(Self.currentPreference, forceRedraw: true)
+            }
         }
 
         // Allow macOS shutdown / restart / logout cleanly without blocking OS termination
@@ -153,6 +229,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     deinit {
+        if let themeObserver {
+            DistributedNotificationCenter.default().removeObserver(themeObserver)
+        }
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
         }

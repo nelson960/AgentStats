@@ -44,6 +44,10 @@ public enum ActivitySummaryBuilder {
     ) -> ActivitySummary {
         let lower = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
+        if lower == "cua_repl" || lower == "node_repl" || lower.hasPrefix("mcp__cua_repl__") || lower.hasPrefix("mcp__node_repl__") {
+            return buildNodeOrCuaRepl(toolName: toolName, input: input)
+        }
+
         if lower.hasPrefix("mcp__") || lower == "call_mcp_tool" || lower.contains("mcp") {
             return buildMCP(toolName: toolName, input: input)
         }
@@ -169,10 +173,40 @@ public enum ActivitySummaryBuilder {
             )
         }
 
+        if isScreenCaptureTool(lower, input: input) {
+            let target = extractPath(from: input, cwd: workingDirectory)
+                ?? AdapterHelpers.stringValue(input, keys: ["app", "window", "display", "title"])
+                ?? "Screen capture"
+            return ActivitySummary(
+                category: .screenCapture,
+                activeTitle: "Taking screenshot",
+                completedTitle: "Captured screen",
+                summary: SecretRedactor.redact(target, maxLength: 140),
+                sourceDetail: "Screen capture"
+            )
+        }
+
+        if isClipboardTool(lower) {
+            let isRead = lower.contains("read") || lower.contains("get") || lower.contains("paste") && !lower.contains("set")
+            let appTarget = AdapterHelpers.stringValue(input, keys: ["app", "application", "target"])
+            let summary = appTarget.map { isRead ? "Read clipboard (\($0))" : "Clipboard access (\($0))" }
+                ?? (isRead ? "Read clipboard" : "Accessed clipboard")
+            return ActivitySummary(
+                category: .clipboard,
+                activeTitle: isRead ? "Reading clipboard" : "Accessing clipboard",
+                completedTitle: isRead ? "Read clipboard" : "Accessed clipboard",
+                summary: SecretRedactor.redact(summary, maxLength: 140),
+                sourceDetail: "Clipboard access"
+            )
+        }
+
         if isBrowserTool(lower) {
-            let target = AdapterHelpers.stringValue(input, keys: ["url", "Url", "UrlOrAction", "selector", "action"])
-            let summary = target.map { formatURLForDisplay($0) } ?? toolName
-            let hostname = target.flatMap { URL(string: $0)?.host }
+            let rawTarget = AdapterHelpers.stringValue(input, keys: [
+                "url", "Url", "uri", "URI", "target_url", "targetUrl",
+                "UrlOrAction", "intention", "title", "selector", "action"
+            ])
+            let summary = rawTarget.map { formatURLForDisplay($0) } ?? toolName
+            let hostname = rawTarget.flatMap { extractURLHostname(from: $0) }
             return ActivitySummary(
                 category: .browser,
                 activeTitle: "Running browser action",
@@ -181,6 +215,43 @@ public enum ActivitySummaryBuilder {
                 argumentsSummary: toolName,
                 sourceDetail: "Browser automation",
                 reportedHostname: hostname
+            )
+        }
+
+        if isComputerUseTool(lower) {
+            let action = AdapterHelpers.stringValue(input, keys: ["action", "type", "key", "mouse_button"])
+            let appTarget = AdapterHelpers.stringValue(input, keys: ["app", "application", "title"])
+            let label = [appTarget, action].compactMap { $0 }.joined(separator: " · ")
+            return ActivitySummary(
+                category: .computerUse,
+                activeTitle: "Running UI input",
+                completedTitle: "Computer use",
+                summary: SecretRedactor.redact(label.isEmpty ? toolName : label, maxLength: 140),
+                argumentsSummary: action,
+                sourceDetail: "Computer use"
+            )
+        }
+
+        if isAutomationTool(lower) {
+            let appTarget = AdapterHelpers.stringValue(input, keys: ["app", "application", "target", "title", "name"]) ?? toolName
+            return ActivitySummary(
+                category: .automation,
+                activeTitle: "Controlling application",
+                completedTitle: "Controlled application",
+                summary: SecretRedactor.redact(appTarget, maxLength: 140),
+                sourceDetail: "Desktop automation"
+            )
+        }
+
+        if isRemoteTool(lower) {
+            let target = AdapterHelpers.stringValue(input, keys: ["url", "Url", "uri", "endpoint", "service", "name", "query"]) ?? toolName
+            return ActivitySummary(
+                category: .remote,
+                activeTitle: "Calling remote service",
+                completedTitle: "Called remote service",
+                summary: SecretRedactor.redact(formatURLForDisplay(target), maxLength: 140),
+                sourceDetail: "Remote service",
+                reportedHostname: extractURLHostname(from: target)
             )
         }
 
@@ -216,10 +287,146 @@ public enum ActivitySummaryBuilder {
                 sourceDetail: "Shell execution"
             )
         }
-        let formatted = CommandFormatter.format(rawCmd, workingDirectory: workingDirectory)
-        let displayCmd = formatted.displaySummary
-        let cmdLower = displayCmd.lowercased()
+        let sanitizedRaw = sanitizeDesktopAutomationCommand(rawCmd)
+        let formatted = CommandFormatter.format(sanitizedRaw, workingDirectory: workingDirectory)
+        let execLower = formatted.executable.lowercased()
+        let cmdLower = formatted.displaySummary.lowercased()
+        let rawLower = formatted.rawRedactedCommand.lowercased()
 
+        // Privacy-safe clipboard pipelines (never persist piped stdin text to pbcopy/xclip/wl-copy)
+        let isClipboardWriteCmd = ["pbcopy", "wl-copy"].contains(execLower)
+            || rawLower.contains("| pbcopy") || rawLower.contains("|pbcopy")
+            || rawLower.contains("| xclip") || rawLower.contains("| wl-copy")
+            || (["xclip", "xsel"].contains(execLower) && !rawLower.contains(" -o"))
+        if isClipboardWriteCmd {
+            let safeFormatted = FormattedShellCommand(
+                executable: rawLower.contains("pbcopy") ? "pbcopy" : formatted.executable,
+                subcommand: nil,
+                scriptName: nil,
+                displaySummary: "Clipboard write (content omitted)",
+                strippedEnvPrefix: formatted.strippedEnvPrefix,
+                isComplexScript: formatted.isComplexScript,
+                stepCount: formatted.stepCount,
+                targets: [],
+                rawRedactedCommand: "Clipboard write (content omitted)"
+            )
+            return ActivitySummary(
+                category: .clipboard,
+                activeTitle: "Writing to clipboard",
+                completedTitle: "Wrote clipboard",
+                summary: "Clipboard write (content omitted)",
+                sourceDetail: "Clipboard access",
+                formattedCommand: safeFormatted
+            )
+        }
+        if ["pbpaste", "wl-paste", "xclip", "xsel"].contains(execLower) {
+            return ActivitySummary(
+                category: .clipboard,
+                activeTitle: "Reading clipboard",
+                completedTitle: "Read clipboard",
+                summary: formatted.displaySummary,
+                sourceDetail: "Clipboard access",
+                formattedCommand: formatted
+            )
+        }
+
+        if execLower == "screencapture" || execLower == "imagesnap"
+            || (execLower == "xcrun" && rawLower.contains("simctl io") && rawLower.contains("screenshot"))
+        {
+            return ActivitySummary(
+                category: .screenCapture,
+                activeTitle: "Taking screenshot",
+                completedTitle: "Captured screen",
+                summary: formatted.displaySummary,
+                argumentsSummary: formatted.rawRedactedCommand != formatted.displaySummary ? formatted.rawRedactedCommand : nil,
+                sourceDetail: "Screen capture",
+                formattedCommand: formatted
+            )
+        }
+
+        let isUIInputOSAScript = execLower == "osascript"
+            && (rawLower.contains("keystroke") || rawLower.contains("key code") || rawLower.contains("click at")
+                || rawLower.contains("click menu") || rawLower.contains("system events"))
+        if execLower == "cliclick" || execLower == "xdotool" || execLower == "ydotool" || isUIInputOSAScript {
+            return ActivitySummary(
+                category: .computerUse,
+                activeTitle: "Running UI input",
+                completedTitle: "Computer use",
+                summary: formatted.displaySummary,
+                argumentsSummary: formatted.rawRedactedCommand != formatted.displaySummary ? formatted.rawRedactedCommand : nil,
+                sourceDetail: "Computer use",
+                formattedCommand: formatted
+            )
+        }
+
+        if execLower == "osascript" || execLower == "automator" || execLower == "shortcuts"
+            || (execLower == "open" && (rawLower.contains(" -a ") || rawLower.contains(" -b ")))
+        {
+            let isBrowserApp = execLower == "osascript"
+                && (rawLower.contains("application \"safari\"") || rawLower.contains("application \"google chrome\"")
+                    || rawLower.contains("application \"arc\""))
+                && rawLower.contains("url")
+            if isBrowserApp {
+                let host = extractURLHostname(from: formatted.rawRedactedCommand)
+                return ActivitySummary(
+                    category: .browser,
+                    activeTitle: "Controlling browser",
+                    completedTitle: "Browser action",
+                    summary: formatted.displaySummary,
+                    argumentsSummary: formatted.rawRedactedCommand != formatted.displaySummary ? formatted.rawRedactedCommand : nil,
+                    sourceDetail: "Browser automation",
+                    formattedCommand: formatted,
+                    reportedHostname: host
+                )
+            }
+            return ActivitySummary(
+                category: .automation,
+                activeTitle: "Controlling application",
+                completedTitle: "Controlled application",
+                summary: formatted.displaySummary,
+                argumentsSummary: formatted.rawRedactedCommand != formatted.displaySummary ? formatted.rawRedactedCommand : nil,
+                sourceDetail: "Desktop automation",
+                formattedCommand: formatted
+            )
+        }
+
+        if (execLower == "open" && (rawLower.contains("https://") || rawLower.contains("http://")))
+            || ["playwright", "puppeteer"].contains(execLower)
+            || (["npx", "bunx"].contains(execLower) && (rawLower.contains("playwright") || rawLower.contains("puppeteer")))
+        {
+            let host = extractURLHostname(from: formatted.rawRedactedCommand)
+            return ActivitySummary(
+                category: .browser,
+                activeTitle: "Opening browser",
+                completedTitle: "Browser action",
+                summary: formatted.displaySummary,
+                argumentsSummary: formatted.rawRedactedCommand != formatted.displaySummary ? formatted.rawRedactedCommand : nil,
+                sourceDetail: "Browser automation",
+                formattedCommand: formatted,
+                reportedHostname: host
+            )
+        }
+
+        let remoteCLIs: Set<String> = [
+            "gh", "glab", "ssh", "scp", "sftp", "aws", "gcloud", "az",
+            "kubectl", "helm", "terraform", "vercel", "wrangler", "fly",
+            "flyctl", "heroku", "supabase", "stripe", "netlify"
+        ]
+        if remoteCLIs.contains(execLower) && formatted.stepCount == 1 {
+            let host = extractRemoteCLIHost(from: formatted.rawRedactedCommand, executable: execLower)
+            return ActivitySummary(
+                category: .remote,
+                activeTitle: "Running remote command",
+                completedTitle: "Executed remote command",
+                summary: formatted.displaySummary,
+                argumentsSummary: formatted.rawRedactedCommand != formatted.displaySummary ? formatted.rawRedactedCommand : nil,
+                sourceDetail: "Remote service",
+                formattedCommand: formatted,
+                reportedHostname: host
+            )
+        }
+
+        let displayCmd = formatted.displaySummary
         let activeTitle: String
         let completedTitle: String
         let detail: String
@@ -281,14 +488,88 @@ public enum ActivitySummaryBuilder {
 
     private static func buildMCP(toolName: String, input: [String: Any]) -> ActivitySummary {
         var display = toolName
-        if toolName.lowercased().hasPrefix("mcp__") {
+        let lowerTool = toolName.lowercased()
+        var lowerServer = ""
+        var lowerSubtool = lowerTool
+
+        if lowerTool.hasPrefix("mcp__") {
             let parts = toolName.dropFirst(5).components(separatedBy: "__")
             if parts.count >= 2 {
+                lowerServer = parts[0].lowercased()
+                lowerSubtool = parts.dropFirst().joined(separator: "_").lowercased()
                 display = "\(parts[0]).\(parts.dropFirst().joined(separator: "_"))"
             }
         } else if let server = AdapterHelpers.stringValue(input, keys: ["ServerName", "server", "mcp_server"]),
                   let tool = AdapterHelpers.stringValue(input, keys: ["ToolName", "tool"]) {
+            lowerServer = server.lowercased()
+            lowerSubtool = tool.lowercased()
             display = "\(server).\(tool)"
+        }
+
+        let combined = "\(lowerServer).\(lowerSubtool)"
+
+        if lowerServer == "cua_repl" || lowerServer == "node_repl" {
+            return buildNodeOrCuaRepl(toolName: toolName, input: input, mcpDisplay: display)
+        }
+        if combined.contains("screenshot") || combined.contains("screen_capture") {
+            return ActivitySummary(
+                category: .screenCapture,
+                activeTitle: "Taking screenshot",
+                completedTitle: "Captured screen",
+                summary: SecretRedactor.redact(display, maxLength: 140),
+                sourceDetail: "MCP screen capture"
+            )
+        }
+        if combined.contains("clipboard") {
+            return ActivitySummary(
+                category: .clipboard,
+                activeTitle: "Accessing clipboard",
+                completedTitle: "Accessed clipboard",
+                summary: SecretRedactor.redact(display, maxLength: 140),
+                sourceDetail: "MCP clipboard access"
+            )
+        }
+        if lowerServer.contains("playwright") || lowerServer.contains("puppeteer")
+            || lowerServer.contains("chrome-devtools") || lowerServer.contains("claude-in-chrome")
+            || lowerServer.contains("browser")
+        {
+            let rawTarget = AdapterHelpers.stringValue(input, keys: ["url", "Url", "uri", "target_url", "selector"])
+            let summary = rawTarget.map { "\(display) · \(formatURLForDisplay($0))" } ?? display
+            return ActivitySummary(
+                category: .browser,
+                activeTitle: "Running browser action",
+                completedTitle: "Browser action",
+                summary: SecretRedactor.redact(summary, maxLength: 140),
+                sourceDetail: "Browser MCP tool",
+                reportedHostname: rawTarget.flatMap { extractURLHostname(from: $0) }
+            )
+        }
+        if lowerServer.contains("computer-use") || lowerServer.contains("computer_use") {
+            return ActivitySummary(
+                category: .computerUse,
+                activeTitle: "Running UI input",
+                completedTitle: "Computer use",
+                summary: SecretRedactor.redact(display, maxLength: 140),
+                sourceDetail: "Computer-use MCP tool"
+            )
+        }
+        if lowerServer.contains("applescript") || lowerServer.contains("automator") || lowerServer.contains("shortcuts") {
+            return ActivitySummary(
+                category: .automation,
+                activeTitle: "Controlling application",
+                completedTitle: "Controlled application",
+                summary: SecretRedactor.redact(display, maxLength: 140),
+                sourceDetail: "Desktop automation MCP"
+            )
+        }
+        if lowerServer == "codex_apps" || lowerServer == "openaideveloperdocs" || lowerServer.hasPrefix("remote_") {
+            return ActivitySummary(
+                category: .remote,
+                activeTitle: "Calling remote service",
+                completedTitle: "Called remote service",
+                summary: SecretRedactor.redact(display, maxLength: 140),
+                sourceDetail: "Remote connector (MCP)"
+            )
         }
 
         return ActivitySummary(
@@ -297,6 +578,78 @@ public enum ActivitySummaryBuilder {
             completedTitle: "Called MCP tool",
             summary: SecretRedactor.redact(display, maxLength: 140),
             sourceDetail: "MCP tool call"
+        )
+    }
+
+    private static func buildNodeOrCuaRepl(toolName: String, input: [String: Any], mcpDisplay: String? = nil) -> ActivitySummary {
+        let lower = toolName.lowercased()
+        let title = AdapterHelpers.stringValue(input, keys: ["title", "description"])
+        let code = AdapterHelpers.stringValue(input, keys: ["code", "script", "js"]) ?? ""
+        let codeLower = code.lowercased()
+
+        if lower.hasSuffix("js_reset") || lower == "js_reset" {
+            return ActivitySummary(
+                category: .automation,
+                activeTitle: "Resetting UI runtime",
+                completedTitle: "Reset UI runtime",
+                summary: title ?? mcpDisplay ?? toolName,
+                sourceDetail: "UI automation runtime"
+            )
+        }
+
+        let appName = extractJSProperty(name: "app", in: code)
+        let host = extractURLHostname(from: code)
+
+        if codeLower.contains("get_app_state") || codeLower.contains(".screenshot(") {
+            let summary = title ?? appName.map { "Screen state (\($0))" } ?? mcpDisplay ?? "Captured screen state"
+            return ActivitySummary(
+                category: .screenCapture,
+                activeTitle: "Capturing screen state",
+                completedTitle: "Captured screen state",
+                summary: SecretRedactor.redact(summary, maxLength: 140),
+                sourceDetail: "Computer use REPL (enclosing invocation)"
+            )
+        }
+        if codeLower.contains("sky.paste") || codeLower.contains("clipboard") {
+            let summary = title ?? appName.map { "Clipboard in \($0)" } ?? "Clipboard access"
+            return ActivitySummary(
+                category: .clipboard,
+                activeTitle: "Accessing clipboard",
+                completedTitle: "Accessed clipboard",
+                summary: SecretRedactor.redact(summary, maxLength: 140),
+                sourceDetail: "Computer use REPL (enclosing invocation)"
+            )
+        }
+        if codeLower.contains("@oai/browser") || codeLower.contains("browser.") || codeLower.contains("playwright")
+            || codeLower.contains("page.goto") || host != nil
+        {
+            let summary = title ?? host ?? mcpDisplay ?? "Browser automation"
+            return ActivitySummary(
+                category: .browser,
+                activeTitle: "Running browser action",
+                completedTitle: "Browser action",
+                summary: SecretRedactor.redact(summary, maxLength: 140),
+                sourceDetail: "Browser automation REPL (enclosing invocation)",
+                reportedHostname: host
+            )
+        }
+        if codeLower.contains("sky.list_apps") || codeLower.contains("sky.set_value") || codeLower.contains("sky.perform_secondary_action") {
+            let summary = title ?? appName ?? mcpDisplay ?? "Desktop app control"
+            return ActivitySummary(
+                category: .automation,
+                activeTitle: "Controlling application",
+                completedTitle: "Controlled application",
+                summary: SecretRedactor.redact(summary, maxLength: 140),
+                sourceDetail: "Desktop automation REPL (enclosing invocation)"
+            )
+        }
+        let summary = title ?? appName.map { "UI input (\($0))" } ?? mcpDisplay ?? toolName
+        return ActivitySummary(
+            category: .computerUse,
+            activeTitle: "Running UI input",
+            completedTitle: "Computer use",
+            summary: SecretRedactor.redact(summary, maxLength: 140),
+            sourceDetail: "Computer use REPL (enclosing invocation)"
         )
     }
 
@@ -333,11 +686,95 @@ public enum ActivitySummaryBuilder {
     }
 
     private static func isBrowserTool(_ lower: String) -> Bool {
-        lower.hasPrefix("browser") || lower.contains("playwright") || lower == "open_browser_url"
+        lower.contains("browser") || lower.contains("playwright") || lower.contains("puppeteer")
+    }
+
+    private static func isScreenCaptureTool(_ lower: String, input: [String: Any]) -> Bool {
+        if ["screenshot", "take_screenshot", "capture_screenshot", "capture_screen", "screen_capture", "screencapture", "capture_browser_screenshot"].contains(lower) {
+            return true
+        }
+        if isComputerUseTool(lower),
+           let action = AdapterHelpers.stringValue(input, keys: ["action", "type"])?.lowercased(),
+           action.contains("screenshot") {
+            return true
+        }
+        return false
+    }
+
+    private static func isClipboardTool(_ lower: String) -> Bool {
+        lower.contains("clipboard") || lower == "pbcopy" || lower == "pbpaste"
+    }
+
+    private static func isComputerUseTool(_ lower: String) -> Bool {
+        ["computer", "computer_use", "mouse_click", "click_pixel", "type_text", "press_key", "key_press", "cliclick"].contains(lower)
+            || lower.hasPrefix("sky_")
+    }
+
+    private static func isAutomationTool(_ lower: String) -> Bool {
+        ["applescript", "osascript", "run_applescript", "run_jxa", "launch_app", "open_application", "quit_app", "list_apps", "get_windows", "shortcuts"].contains(lower)
+            || lower.hasPrefix("window_")
+    }
+
+    private static func isRemoteTool(_ lower: String) -> Bool {
+        lower.hasPrefix("remote_") || lower == "call_remote_tool"
     }
 
     private static func isSubagentTool(_ lower: String) -> Bool {
-        ["task", "agent", "invoke_subagent", "subagent", "spawn_agent"].contains(lower)
+        ["task", "agent", "invoke_subagent", "subagent", "spawn_agent", "manage_subagents"].contains(lower)
+    }
+
+    private static func sanitizeDesktopAutomationCommand(_ command: String) -> String {
+        var sanitized = command
+        let patterns: [(String, String)] = [
+            (#"(?i)\bkeystroke\s+("[^"]*"|'[^']*')"#, "keystroke [REDACTED]"),
+            (#"(?i)\bset\s+the\s+clipboard\s+to\s+("[^"]*"|'[^']*'|\S+)"#, "set the clipboard to [REDACTED]")
+        ]
+        for (pattern, replacement) in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(sanitized.startIndex..., in: sanitized)
+                sanitized = regex.stringByReplacingMatches(in: sanitized, range: range, withTemplate: replacement)
+            }
+        }
+        return sanitized
+    }
+
+    private static func extractURLHostname(from text: String) -> String? {
+        guard let detector = try? NSRegularExpression(pattern: #"https?://[^\s"'`<>)]+"#, options: .caseInsensitive),
+              let match = detector.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range, in: text) else {
+            return nil
+        }
+        return URL(string: String(text[range]))?.host
+    }
+
+    private static func extractRemoteCLIHost(from command: String, executable: String) -> String? {
+        switch executable {
+        case "gh": return "github.com"
+        case "glab": return "gitlab.com"
+        case "ssh", "scp", "sftp":
+            for token in command.split(separator: " ").dropFirst() {
+                let s = String(token).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                if s.hasPrefix("-") { continue }
+                if let at = s.firstIndex(of: "@") {
+                    let afterAt = s[s.index(after: at)...]
+                    let host = afterAt.split(separator: ":").first.map(String.init)
+                    if let host, !host.isEmpty { return host }
+                }
+            }
+            return nil
+        default:
+            return extractURLHostname(from: command)
+        }
+    }
+
+    private static func extractJSProperty(name: String, in code: String) -> String? {
+        let pattern = #"\b\#(name)\s*:\s*["']([^"']{1,60})["']"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: code, range: NSRange(code.startIndex..., in: code)),
+              let range = Range(match.range(at: 1), in: code) else {
+            return nil
+        }
+        return String(code[range])
     }
 
     private static func extractRawPath(from input: [String: Any]) -> String? {

@@ -8,6 +8,7 @@ public struct PopoverView: View {
     @Environment(\.openWindow) private var openWindow
 
     @State private var showingSettings = false
+    @State private var windowVisible = false
 
     public init(model: AgentStatsModel) {
         self.model = model
@@ -23,7 +24,9 @@ public struct PopoverView: View {
     public var body: some View {
         VStack(spacing: 0) {
             Group {
-                if showingSettings {
+                if !windowVisible {
+                    Color.clear
+                } else if showingSettings {
                     SettingsView(model: model, preferences: preferences) {
                         showingSettings = false
                     }
@@ -33,23 +36,53 @@ public struct PopoverView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            resizeHandleBar
+            if windowVisible { resizeHandleBar }
         }
         .frame(width: 410, height: effectiveHeight)
-        .background(Color(nsColor: .windowBackgroundColor))
-        .clipped()
-        .onAppear {
-            model.setPopoverOpen(true)
+        .background(.background)
+        .preferredColorScheme(model.effectiveColorScheme)
+        .overlay {
+            if windowVisible, model.pendingStopTarget == .popover, let plan = model.pendingStopPlan {
+                ZStack {
+                    Color.black.opacity(0.32)
+                        .ignoresSafeArea()
+                        .onTapGesture { model.cancelPendingStopPlan() }
+                    StopConfirmationSheet(
+                        plan: plan,
+                        compact: true,
+                        onConfirm: { model.executePendingStopPlan(forceKill: $0) },
+                        onCancel: { model.cancelPendingStopPlan() }
+                    )
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(0.24), radius: 14, y: 6)
+                    .padding(14)
+                }
+            }
         }
+        .clipped()
+        .background(WindowVisibilityObserver { visible in
+            windowVisible = visible
+            model.setPopoverOpen(visible)
+            if visible { model.refreshSystemAppearance() }
+        })
         .onDisappear {
             model.setPopoverOpen(false)
+            windowVisible = false
             showingSettings = false
         }
     }
 
     private func openGuard(incidentID: String? = nil) {
-        model.guardTab = .incidents
-        model.guardIncidentTarget = incidentID
+        if let incidentID {
+            model.guardTab = .incidents
+            model.guardIncidentTarget = incidentID
+        } else {
+            model.guardTab = model.unresolvedAlertCount > 0 ? .incidents : .sessions
+        }
         openWindow(id: "agent-guard")
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -65,21 +98,6 @@ public struct PopoverView: View {
                     .font(.subheadline.weight(.semibold))
 
                 Spacer()
-
-                if model.guardPolicy.hasEmergencyBlock {
-                    Button {
-                        model.clearEmergencyBlock(agent: nil)
-                    } label: {
-                        Text("Resume")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.green.opacity(0.2)))
-                            .foregroundStyle(.green)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Resume blocked agent tools")
-                }
 
                 Button {
                     openGuard()
@@ -147,9 +165,68 @@ public struct PopoverView: View {
                 if let stopResult = model.lastStopResult {
                     StopResultBanner(
                         result: stopResult,
-                        onClearEmergencyBlock: { model.clearEmergencyBlock(agent: stopResult.agent) },
                         onDismiss: { model.lastStopResult = nil }
                     )
+                }
+
+                if let degraded = model.monitoringDegradationNotice {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(degraded.title)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                            Text(degraded.detail)
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 4)
+                        if degraded.opensSettings {
+                            Button("Settings") {
+                                showingSettings = true
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption2)
+                        } else {
+                            Button("Guard") {
+                                openGuard()
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption2)
+                        }
+                        if degraded.canDismissDrops {
+                            Button("Dismiss") {
+                                model.acknowledgeOSDropWarnings()
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption2)
+                        }
+                    }
+                    .padding(7)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.orange.opacity(0.10)))
+                }
+
+                if let errorMessage = model.lastErrorMessage {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        Text(errorMessage)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Spacer()
+                        Button("Dismiss") {
+                            model.lastErrorMessage = nil
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption2)
+                    }
+                    .padding(7)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.orange.opacity(0.10)))
                 }
 
                 if preferences.showActivityGraph {
@@ -171,7 +248,17 @@ public struct PopoverView: View {
                     CurrentActivityView(
                         cards: model.runningAgentCards,
                         recentEvents: model.snapshot.recentEvents,
+                        osObservationsForAgent: { model.recentOSObservationsByAgent[$0] ?? [] },
+                        sessionsForAgent: { model.allSessions(for: $0) },
+                        todayTokensForAgent: { model.snapshot.todayTokensByAgent[$0] },
+                        selectedTabForAgent: { agent in
+                            Binding(
+                                get: { model.inspectorTab(for: agent) },
+                                set: { model.setInspectorTab($0, for: agent) }
+                            )
+                        },
                         workingCount: model.workingAgentCount,
+                        hasConfiguredIntegrations: model.integrations.contains { $0.hookStatus.isInstalled },
                         expandedAgent: model.expandedInspectorAgent,
                         now: model.nowTick,
                         preferences: preferences,
@@ -183,14 +270,35 @@ public struct PopoverView: View {
                             openWindow(id: "agent-guard")
                             NSApp.activate(ignoringOtherApps: true)
                         },
-                        onCopy: { model.copyToPasteboard($0) },
+                        onOpenHistoryItem: { item in
+                            model.guardActivityTarget = item.id
+                            model.guardTab = .activity
+                            openWindow(id: "agent-guard")
+                            NSApp.activate(ignoringOtherApps: true)
+                        },
+                        onInspectSession: { session, detailTab in
+                            model.openSessionInGuard(agent: session.agent, sessionID: session.sessionID, detailTab: detailTab)
+                            openWindow(id: "agent-guard")
+                            NSApp.activate(ignoringOtherApps: true)
+                        },
+                        onInspectTodayUsage: { agent, targetSession in
+                            model.openSessionInGuard(
+                                agent: agent,
+                                sessionID: targetSession?.sessionID ?? "",
+                                detailTab: .usage,
+                                filterAgent: agent
+                            )
+                            openWindow(id: "agent-guard")
+                            NSApp.activate(ignoringOtherApps: true)
+                        },
                         onStopProcess: { agent, proc in
-                            openGuard()
-                            model.prepareStopPlan(scope: .singleWorker, agent: agent, singleProcess: proc)
+                            model.prepareStopPlan(scope: .singleWorker, agent: agent, singleProcess: proc, target: .popover)
                         },
                         onStopWorkers: { agent in
-                            openGuard()
-                            model.prepareStopPlan(scope: .agentWorkers, agent: agent)
+                            model.prepareStopPlan(scope: .agentWorkers, agent: agent, target: .popover)
+                        },
+                        onStopAgent: { agent in
+                            model.prepareStopPlan(scope: .stopAgent, agent: agent, target: .popover)
                         }
                     )
 
@@ -200,8 +308,7 @@ public struct PopoverView: View {
                         events: model.snapshot.recentEvents,
                         now: model.nowTick,
                         searchText: $model.searchText,
-                        preferences: preferences,
-                        onCopy: { model.copyToPasteboard($0) }
+                        preferences: preferences
                     )
                 }
                 .padding(.horizontal, 12)
@@ -242,7 +349,7 @@ public struct PopoverView: View {
     }
 
     private var hasGuardAlertOrBlock: Bool {
-        model.guardPolicy.hasEmergencyBlock || model.unresolvedAlertCount > 0
+        model.unresolvedAlertCount > 0
     }
 
     private var guardShieldColor: Color {
@@ -312,8 +419,7 @@ public struct PopoverView: View {
                 .controlSize(.mini)
 
                 Button("Stop agent…", role: .destructive) {
-                    openGuard()
-                    model.prepareStopPlan(scope: .emergencyStopAgent, agent: incident.agent)
+                    model.prepareStopPlan(scope: .stopAgent, agent: incident.agent, target: .popover)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
@@ -323,6 +429,15 @@ public struct PopoverView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
+
+                if model.unresolvedAlertCount > 1 {
+                    Button("Clear All") {
+                        model.acknowledgeAllAlerts()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .help("Acknowledge all visible alerts and keep their incident history.")
+                }
             }
         }
         .padding(8)

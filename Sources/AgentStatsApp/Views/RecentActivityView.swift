@@ -6,7 +6,6 @@ struct RecentActivityView: View {
     let now: Date
     @Binding var searchText: String
     @ObservedObject var preferences: ActivityPreferences
-    let onCopy: (String) -> Void
 
     @State private var expandedEventIDs: Set<UUID> = []
     @State private var showingFilterPopover = false
@@ -109,8 +108,7 @@ struct RecentActivityView: View {
                                     } else {
                                         expandedEventIDs.insert(event.id)
                                     }
-                                },
-                                onCopy: onCopy
+                                }
                             )
                         }
                     }
@@ -139,7 +137,7 @@ struct RecentActivityView: View {
             VStack(alignment: .leading, spacing: 6) {
                 filterRow(label: "Agent") {
                     Picker("Agent", selection: $preferences.agentFilter) {
-                        ForEach(AgentFilterOption.allCases) { Text($0.label).tag($0) }
+                        ForEach(visibleAgentFilterOptions) { Text($0.label).tag($0) }
                     }
                     .labelsHidden()
                 }
@@ -181,6 +179,10 @@ struct RecentActivityView: View {
         .frame(width: 250)
     }
 
+    private var visibleAgentFilterOptions: [AgentFilterOption] {
+        AgentFilterOption.visibleCases(disabledAgents: preferences.disabledHookAgents)
+    }
+
     private func filterRow<Content: View>(label: String, @ViewBuilder content: () -> Content) -> some View {
         HStack {
             Text(label)
@@ -199,7 +201,6 @@ private struct RecentEventRow: View {
     @ObservedObject var preferences: ActivityPreferences
     let isExpanded: Bool
     let onToggleExpand: () -> Void
-    let onCopy: (String) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -260,7 +261,7 @@ private struct RecentEventRow: View {
             .buttonStyle(.plain)
 
             if isExpanded {
-                EventDetailView(event: event, preferences: preferences, onCopy: onCopy)
+                EventDetailView(event: event, preferences: preferences)
             }
         }
         .padding(.horizontal, 7)
@@ -272,7 +273,7 @@ private struct RecentEventRow: View {
     }
 
     private var categoryIcon: some View {
-        Image(systemName: symbolName)
+        Image(systemName: event.category.symbolName)
             .font(.system(size: 10))
             .foregroundStyle(.secondary)
             .frame(width: 18, height: 18)
@@ -280,18 +281,6 @@ private struct RecentEventRow: View {
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .fill(Color.primary.opacity(0.06))
             )
-    }
-
-    private var symbolName: String {
-        switch event.category {
-        case .shell: return "terminal"
-        case .file: return "doc.text"
-        case .web: return "globe"
-        case .mcp: return "puzzlepiece.extension"
-        case .browser: return "safari"
-        case .subagent: return "person.2"
-        case .other: return "wrench"
-        }
     }
 
     @ViewBuilder

@@ -92,6 +92,8 @@ public final class ProcessMonitor: @unchecked Sendable {
     }()
 
     private var previousSamples: [Int32: PIDMetricSample] = [:]
+    private var processMetadataCache: [Int32: (startSec: UInt64, startUsec: UInt64, execPath: String?, cmdLine: String?)] = [:]
+    private var measuredCommandCache: [Int32: (startSec: UInt64, startUsec: UInt64, cmdLine: String?)] = [:]
     private let socketTracker = SocketTracker()
     private let lock = NSLock()
     private let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -115,6 +117,8 @@ public final class ProcessMonitor: @unchecked Sendable {
                 measuredBy: measureProcess
             )
             previousSamples = nextSamples
+            let livePIDs = Set(raw.map(\.pid))
+            measuredCommandCache = measuredCommandCache.filter { livePIDs.contains($0.key) }
             return snapshots
         }
 
@@ -151,6 +155,43 @@ public final class ProcessMonitor: @unchecked Sendable {
             )
         }
         return enriched
+    }
+
+    /// Merges Network Extension flow observations into existing sampled snapshots, preserving
+    /// resolved `remoteHostname`s on active sockets and surfacing short-lived connections.
+    public func mergeNEFlows(
+        _ flowsByAgent: [AgentKind: [NEFlowObservation]],
+        into snapshots: [AgentKind: AgentProcessSnapshot],
+        now: Date = Date()
+    ) -> [AgentKind: AgentProcessSnapshot] {
+        guard !flowsByAgent.isEmpty else { return snapshots }
+        let merged = socketTracker.mergeNetworkFlows(flowsByAgent, existingSnapshots: snapshots, now: now)
+        guard !merged.isEmpty else { return snapshots }
+
+        var output = snapshots
+        for (agent, connections) in merged {
+            if let snap = output[agent] {
+                output[agent] = AgentProcessSnapshot(
+                    agent: snap.agent,
+                    rootPIDs: snap.rootPIDs,
+                    rootProcesses: snap.rootProcesses,
+                    childProcesses: snap.childProcesses,
+                    networkConnections: connections,
+                    totalCPUPercent: snap.totalCPUPercent,
+                    totalMemoryBytes: snap.totalMemoryBytes,
+                    totalDiskReadBytes: snap.totalDiskReadBytes,
+                    totalDiskWrittenBytes: snap.totalDiskWrittenBytes,
+                    diskReadBytesPerSec: snap.diskReadBytesPerSec,
+                    diskWriteBytesPerSec: snap.diskWriteBytesPerSec,
+                    isCPUSampled: snap.isCPUSampled,
+                    isMemoryAvailable: snap.isMemoryAvailable,
+                    isDiskIOAvailable: snap.isDiskIOAvailable,
+                    isNetworkSampled: true,
+                    isRunning: snap.isRunning
+                )
+            }
+        }
+        return output
     }
 
     public static func buildSnapshots(
@@ -322,9 +363,12 @@ public final class ProcessMonitor: @unchecked Sendable {
     }
 
     public static func classifyAgent(_ proc: RawProcessRecord) -> AgentKind? {
-        let nameLower = proc.name.lowercased()
-        let pathLower = (proc.executablePath ?? "").lowercased()
-        let cmdLower = (proc.commandLine ?? "").lowercased()
+        classifyAgent(name: proc.name, executablePath: proc.executablePath, commandLine: proc.commandLine)
+    }
+
+    public static func classifyAgent(name: String, executablePath: String?, commandLine: String?) -> AgentKind? {
+        let nameLower = name.lowercased()
+        let pathLower = (executablePath ?? "").lowercased()
 
         // Never match AgentStats itself, its hook forwarder, or web browsers
         if nameLower.contains("agentstats") || nameLower.contains("event-forwarder") || pathLower.contains("agentstats") {
@@ -335,20 +379,78 @@ public final class ProcessMonitor: @unchecked Sendable {
             return nil
         }
 
+        let cmdLower = commandLine?.lowercased() ?? ""
         if nameLower == "claude" || pathLower.hasSuffix("/claude") || pathLower.contains("/claude.app/") || cmdLower.contains("@anthropic-ai/claude-code") {
             return .claudeCode
         }
         if nameLower == "codex" || pathLower.hasSuffix("/codex") || pathLower.contains("/codex.app/") ||
+            pathLower.contains("/codexcli.app/") || pathLower.contains("/codex computer use.app/") ||
             nameLower.contains("codex-app") || nameLower.contains("codex (aperitif") ||
-            nameLower.hasPrefix("codex-") || cmdLower.contains("@openai/codex") ||
-            nameLower == "chatgpt" || nameLower.hasPrefix("chatgpt ") ||
-            nameLower.contains("(chatgpt") || pathLower.contains("/chatgpt.app/") ||
-            pathLower.contains("/codex computer use.app/") || nameLower == "skycomputeruseservice" {
+            nameLower == "codex-code-mode-host" || nameLower.hasPrefix("codex-") ||
+            nameLower.contains("skycomputeruse") || nameLower == "bare-modifier-monitor" ||
+            cmdLower.contains("@openai/codex") || cmdLower.contains("/cua_node/") ||
+            (pathLower.contains("/chatgpt.app/") && (nameLower.contains("computer use") || cmdLower.contains("codex") || cmdLower.contains("artifact-sessions") || cmdLower.contains("cua_node"))) {
             return .codex
         }
         if nameLower == "antigravity" || pathLower.contains("/antigravity.app/") ||
             (nameLower.contains("language_server") && (pathLower.contains("antigravity") || cmdLower.contains("antigravity"))) {
             return .antigravity
+        }
+        return nil
+    }
+
+    /// Bounded live ancestry lookup for authorization when fork notifications have not arrived.
+    /// Rechecks every observed parent and birth time before trusting an executable classification.
+    public static func verifiedAgentLineage(startPID: Int32, userID: UInt32,
+                                            expectedBirth: (seconds: UInt64, microseconds: UInt64)? = nil,
+                                            expectedVersion: Int32? = nil, expectedParentPID: Int32? = nil,
+                                            deadlineUptime: UInt64) -> AgentKind? {
+        func identity(_ pid: Int32) -> proc_bsdinfo? {
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+                  info.pbi_ruid == userID, info.pbi_start_tvsec > 0 else { return nil }
+            return info
+        }
+        func same(_ lhs: proc_bsdinfo, _ rhs: proc_bsdinfo) -> Bool {
+            lhs.pbi_pid == rhs.pbi_pid && lhs.pbi_ppid == rhs.pbi_ppid &&
+            lhs.pbi_start_tvsec == rhs.pbi_start_tvsec && lhs.pbi_start_tvusec == rhs.pbi_start_tvusec &&
+            lhs.pbi_ruid == rhs.pbi_ruid
+        }
+        guard startPID > 1, DispatchTime.now().uptimeNanoseconds < deadlineUptime,
+              let initial = identity(startPID) else { return nil }
+        if let expectedBirth {
+            guard initial.pbi_start_tvsec == expectedBirth.seconds,
+                  initial.pbi_start_tvusec == expectedBirth.microseconds else { return nil }
+        } else {
+            guard let expectedVersion, expectedVersion > 0,
+                  let token = XPCConnectionHelper.liveAuditToken(forPID: startPID),
+                  audit_token_to_pidversion(token) == expectedVersion,
+                  audit_token_to_ruid(token) == userID else { return nil }
+        }
+        if let expectedParentPID, expectedParentPID > 0, initial.pbi_ppid != UInt32(expectedParentPID) { return nil }
+        var ancestry: [(Int32, proc_bsdinfo)] = []
+        var pid = startPID
+        for _ in 0..<16 {
+            guard pid > 1, DispatchTime.now().uptimeNanoseconds < deadlineUptime,
+                  let current = identity(pid) else { return nil }
+            if let previous = ancestry.last?.1 {
+                // A recycled parent born after its child cannot establish this ancestry.
+                guard current.pbi_start_tvsec < previous.pbi_start_tvsec ||
+                    (current.pbi_start_tvsec == previous.pbi_start_tvsec && current.pbi_start_tvusec <= previous.pbi_start_tvusec) else { return nil }
+            } else if !same(initial, current) { return nil }
+            ancestry.append((pid, current))
+            if let path = executablePath(forPID: pid),
+               let agent = classifyAgent(name: URL(fileURLWithPath: path).lastPathComponent, executablePath: path, commandLine: nil) {
+                for (observedPID, observed) in ancestry.reversed() {
+                    guard DispatchTime.now().uptimeNanoseconds < deadlineUptime,
+                          let verified = identity(observedPID), same(observed, verified) else { return nil }
+                }
+                return agent
+            }
+            let parent = Int32(current.pbi_ppid)
+            guard parent != pid else { return nil }
+            pid = parent
         }
         return nil
     }
@@ -362,7 +464,7 @@ public final class ProcessMonitor: @unchecked Sendable {
             return true
         }
         if lowerName.contains("language_server") || lowerPath.contains("chrome_crashpad_handler") ||
-            lowerName == "bare-modifier-monitor" || lowerName == "skycomputeruseservice" ||
+            lowerName == "bare-modifier-monitor" || lowerName.contains("skycomputeruse") ||
             lowerName == "codex-code-mode-host" || lowerName == "node_repl" || lowerName == "spawn-helper" {
             return true
         }
@@ -381,7 +483,8 @@ public final class ProcessMonitor: @unchecked Sendable {
         }
         // Persistent MCP / extension-host / language-server daemons
         if lowerCmd.contains("mcp-server") || lowerCmd.contains("mcp_server") ||
-            lowerCmd.contains("@modelcontextprotocol") || lowerCmd.contains("language-server") ||
+            lowerCmd.contains("@modelcontextprotocol") || lowerCmd.contains("chrome-devtools-mcp") ||
+            lowerCmd.contains("playwright-mcp") || lowerCmd.contains("language-server") ||
             lowerCmd.contains("analysis-server") || lowerCmd.contains("--lsp") ||
             lowerCmd.contains("tooling-daemon") || lowerCmd.contains("extensionhost") ||
             lowerCmd.contains("extension-host") || lowerCmd.contains("ptyhost") || lowerCmd.contains("pty-host") {
@@ -418,12 +521,24 @@ public final class ProcessMonitor: @unchecked Sendable {
               identity.pbi_uid == process.userID else { return nil }
 
         let usage = readResourceUsage(pid: process.pid)
+        let resolvedCmdLine: String?
+        if let existing = process.commandLine {
+            resolvedCmdLine = existing
+        } else if let cached = measuredCommandCache[process.pid],
+                  cached.startSec == process.startTimeSeconds,
+                  cached.startUsec == process.startTimeMicroseconds {
+            resolvedCmdLine = cached.cmdLine
+        } else {
+            let cmd = autoreleasepool { readCommandLine(pid: process.pid) }
+            measuredCommandCache[process.pid] = (process.startTimeSeconds, process.startTimeMicroseconds, cmd)
+            resolvedCmdLine = cmd
+        }
         return RawProcessRecord(
             pid: process.pid,
             parentPID: process.parentPID,
             name: process.name,
             executablePath: process.executablePath,
-            commandLine: process.commandLine ?? readCommandLine(pid: process.pid),
+            commandLine: resolvedCmdLine,
             workingDirectory: readWorkingDirectory(pid: process.pid),
             cpuTimeNanoseconds: usage.cpuNanoseconds,
             residentBytes: usage.memoryBytes,
@@ -504,6 +619,10 @@ public final class ProcessMonitor: @unchecked Sendable {
         }
         let pidCount = actualSize / stride
 
+        let cachedSnapshot = lock.withLock { processMetadataCache }
+        var nextCache: [Int32: (startSec: UInt64, startUsec: UInt64, execPath: String?, cmdLine: String?)] = [:]
+        nextCache.reserveCapacity(pidCount)
+
         var records: [RawProcessRecord] = []
         records.reserveCapacity(pidCount)
 
@@ -515,6 +634,22 @@ public final class ProcessMonitor: @unchecked Sendable {
             var bsdInfo = proc_bsdinfo()
             let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
             let hasBsd = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, bsdSize) == bsdSize
+
+            let startSec = hasBsd ? UInt64(bsdInfo.pbi_start_tvsec) : UInt64(kp.kp_proc.p_starttime.tv_sec)
+            let startUsec = hasBsd ? UInt64(bsdInfo.pbi_start_tvusec) : UInt64(kp.kp_proc.p_starttime.tv_usec)
+
+            let execPath: String?
+            let cachedCmdLine: String?
+            let hasCached: Bool
+            if let entry = cachedSnapshot[pid], entry.startSec == startSec, entry.startUsec == startUsec {
+                execPath = entry.execPath
+                cachedCmdLine = entry.cmdLine
+                hasCached = true
+            } else {
+                execPath = Self.executablePath(forPID: pid)
+                cachedCmdLine = nil
+                hasCached = false
+            }
 
             let commName: String = hasBsd ? withUnsafePointer(to: bsdInfo.pbi_name) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN) * 2) {
@@ -529,7 +664,6 @@ public final class ProcessMonitor: @unchecked Sendable {
                 }
             }
 
-            let execPath = readExecutablePath(pid: pid)
             let resolvedName: String
             if !commName.isEmpty {
                 resolvedName = commName
@@ -543,19 +677,23 @@ public final class ProcessMonitor: @unchecked Sendable {
 
             let parentPID = hasBsd ? Int32(bsdInfo.pbi_ppid) : Int32(kp.kp_eproc.e_ppid)
             let userID = hasBsd ? bsdInfo.pbi_uid : kp.kp_eproc.e_ucred.cr_uid
-            let startSec = hasBsd ? UInt64(bsdInfo.pbi_start_tvsec) : UInt64(kp.kp_proc.p_starttime.tv_sec)
-            let startUsec = hasBsd ? UInt64(bsdInfo.pbi_start_tvusec) : UInt64(kp.kp_proc.p_starttime.tv_usec)
 
-            // Only invoke sysctl KERN_PROCARGS2 when the process name/path might belong to an agent
-            let lowerName = resolvedName.lowercased()
-            let lowerPath = (execPath ?? "").lowercased()
-            let needsCmdLine = lowerName.contains("claude") || lowerName.contains("codex") ||
-                lowerName.contains("chatgpt") || lowerName.contains("skycomputeruse") ||
-                lowerName.contains("antigravity") || lowerName.contains("language_server") ||
-                lowerName == "node" || lowerName.hasPrefix("python") || lowerName == "electron" ||
-                lowerPath.contains("antigravity") || lowerPath.contains("codex") ||
-                lowerPath.contains("chatgpt") || lowerPath.contains("claude")
-            let cmdLine = needsCmdLine ? readCommandLine(pid: pid) : nil
+            let cmdLine: String?
+            if hasCached {
+                cmdLine = cachedCmdLine
+            } else {
+                // Only invoke sysctl KERN_PROCARGS2 when the process name/path might belong to an agent
+                let lowerName = resolvedName.lowercased()
+                let lowerPath = (execPath ?? "").lowercased()
+                let needsCmdLine = lowerName.contains("claude") || lowerName.contains("codex") ||
+                    lowerName.contains("chatgpt") || lowerName.contains("skycomputeruse") ||
+                    lowerName.contains("antigravity") || lowerName.contains("language_server") ||
+                    lowerName == "node" || lowerName.hasPrefix("python") || lowerName == "electron" ||
+                    lowerPath.contains("antigravity") || lowerPath.contains("codex") ||
+                    lowerPath.contains("chatgpt") || lowerPath.contains("claude")
+                cmdLine = needsCmdLine ? autoreleasepool { readCommandLine(pid: pid) } : nil
+            }
+            nextCache[pid] = (startSec, startUsec, execPath, cmdLine)
             records.append(
                 RawProcessRecord(
                     pid: pid,
@@ -571,10 +709,11 @@ public final class ProcessMonitor: @unchecked Sendable {
             )
         }
 
+        lock.withLock { processMetadataCache = nextCache }
         return records
     }
 
-    private func readExecutablePath(pid: Int32) -> String? {
+    public static func executablePath(forPID pid: Int32) -> String? {
         var buffer = [CChar](repeating: 0, count: 4096) // PROC_PIDPATHINFO_MAXSIZE
         let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
         guard length > 0 else { return nil }
@@ -619,7 +758,7 @@ public final class ProcessMonitor: @unchecked Sendable {
         for targets: [ObservedProcess],
         now: Date = Date()
     ) -> [ObservedNetworkConnection] {
-        var rows: [(item: ObservedNetworkConnection, localPort: UInt16, localAddress: String)] = []
+        var rows: [ObservedNetworkConnection] = []
         var seenKeys: Set<String> = []
 
         for target in targets {
@@ -678,7 +817,7 @@ public final class ProcessMonitor: @unchecked Sendable {
                 if remotePort > 0 {
                     address = formatAddress(ini: ini, family: family, remote: true)
                     port = remotePort
-                    direction = .outbound
+                    direction = stateName == "SYN_SENT" ? .outbound : (stateName == "SYN_RCVD" ? .inbound : .unknown)
                 } else if (stateName == "LISTEN" || protoName == "UDP") && localPort > 0 {
                     address = formatAddress(ini: ini, family: family, remote: false)
                     port = localPort
@@ -693,7 +832,7 @@ public final class ProcessMonitor: @unchecked Sendable {
                 guard !seenKeys.contains(dedupKey) else { continue }
                 seenKeys.insert(dedupKey)
 
-                rows.append((
+                rows.append(
                     ObservedNetworkConnection(
                         pid: pid,
                         processName: target.name,
@@ -708,28 +847,12 @@ public final class ProcessMonitor: @unchecked Sendable {
                         lastObservedAt: now,
                         isActive: true,
                         observationKey: dedupKey
-                    ),
-                    localPort,
-                    localAddress
-                ))
+                    )
+                )
             }
         }
 
-        let listeners = Dictionary(grouping: rows.filter { $0.item.state == "LISTEN" }, by: \.localPort)
-        return rows.map { row in
-            let item = row.item
-            guard item.protocolName == "TCP", item.direction == .outbound,
-                  listeners[row.localPort]?.contains(where: {
-                      $0.localAddress == row.localAddress || $0.localAddress == "::" || $0.localAddress == "0.0.0.0"
-                  }) == true else { return item }
-            return ObservedNetworkConnection(
-                pid: item.pid, processName: item.processName, executablePath: item.executablePath,
-                protocolName: item.protocolName, remoteAddress: item.remoteAddress, remotePort: item.remotePort,
-                state: item.state, destinationClass: item.destinationClass, direction: .unknown,
-                firstObservedAt: item.firstObservedAt, lastObservedAt: item.lastObservedAt,
-                observationKey: item.observationKey
-            )
-        }
+        return rows
     }
 
     private func formatAddress(ini: in_sockinfo, family: Int32, remote: Bool) -> String {

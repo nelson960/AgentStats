@@ -4,15 +4,15 @@ import Darwin
 public enum StopScope: String, Codable, Sendable {
     case singleWorker = "single_worker"
     case agentWorkers = "agent_workers"
-    case emergencyStopAgent = "emergency_stop_agent"
-    case emergencyStopAll = "emergency_stop_all"
+    case stopAgent = "stop_agent"
+    case stopAll = "stop_all"
 
     public var displayName: String {
         switch self {
         case .singleWorker: return "Stop worker process"
         case .agentWorkers: return "Stop worker processes"
-        case .emergencyStopAgent: return "Emergency stop agent"
-        case .emergencyStopAll: return "Emergency stop all agents"
+        case .stopAgent: return "Stop agent"
+        case .stopAll: return "Stop all agents"
         }
     }
 }
@@ -83,7 +83,6 @@ public struct ProcessStopPlan: Equatable, Identifiable, Sendable {
     public let agent: AgentKind?
     public let targets: [ProcessStopTarget]
     public let excluded: [ProcessStopExclusion]
-    public let blockNewToolsFirst: Bool
 }
 
 public struct ProcessStopFailure: Identifiable, Equatable, Sendable {
@@ -96,21 +95,18 @@ public struct ProcessStopFailure: Identifiable, Equatable, Sendable {
 public struct ProcessStopResult: Equatable, Sendable {
     public let scope: StopScope
     public let agent: AgentKind?
-    public let emergencyPolicySaved: Bool
     public let terminatedPIDs: [Int32]
     public let stillRunning: [ProcessStopTarget]
     public let failedOrSkipped: [ProcessStopFailure]
-    public let blockErrorMessage: String?
-    public let blockCoverageMessage: String?
 
     public var isFullyStopped: Bool {
-        stillRunning.isEmpty && failedOrSkipped.isEmpty && blockErrorMessage == nil && blockCoverageMessage == nil
+        stillRunning.isEmpty && failedOrSkipped.isEmpty
     }
 }
 
 /// Verified Darwin process control service.
 /// Never sends SIGSTOP, never signals system/own/IDE host processes or mismatched start-times,
-/// blocks new tool requests before terminating on Emergency Stop, and verifies actual process exit.
+/// and verifies actual process exit without adding persistent tool blocks.
 public enum ProcessControl {
     public static func buildPlan(
         scope: StopScope,
@@ -178,7 +174,7 @@ public enum ProcessControl {
                 }
             }
 
-        case .emergencyStopAgent:
+        case .stopAgent:
             if let targetAgent = agent, let snap = snapshots[targetAgent] {
                 for child in snap.childProcesses.reversed() {
                     inspect(child, ownerAgent: targetAgent, isRoot: false)
@@ -188,7 +184,7 @@ public enum ProcessControl {
                 }
             }
 
-        case .emergencyStopAll:
+        case .stopAll:
             for (kind, snap) in snapshots.sorted(by: { $0.key.rawValue < $1.key.rawValue }) where kind != .other {
                 for child in snap.childProcesses.reversed() {
                     inspect(child, ownerAgent: kind, isRoot: false)
@@ -203,8 +199,7 @@ public enum ProcessControl {
             scope: scope,
             agent: agent,
             targets: targets,
-            excluded: excluded,
-            blockNewToolsFirst: scope == .emergencyStopAgent || scope == .emergencyStopAll
+            excluded: excluded
         )
     }
 
@@ -253,7 +248,7 @@ public enum ProcessControl {
             commandLine: nil,
             userID: bsd.pbi_uid,
             isRuntimeHelper: target.isRuntimeHelper,
-            scope: .emergencyStopAgent,
+            scope: .stopAgent,
             ownPID: ownPID,
             currentUID: currentUID
         ) {
@@ -264,66 +259,17 @@ public enum ProcessControl {
     }
 
     /// Executes a pre-built stop plan:
-    /// 1. For Emergency Stop, atomically persists `blockNewTools` FIRST via `GuardPolicyStore`.
-    /// 2. Re-verifies every PID's start-time, UID, and executable path right before sending `SIGTERM`.
-    /// 3. Polls until exit (`graceTimeoutSeconds`), optionally escalating to `SIGKILL` when `forceKill == true`.
+    /// 1. Re-verifies every PID's start-time, UID, and executable path right before sending `SIGTERM`.
+    /// 2. Polls until exit (`graceTimeoutSeconds`), optionally escalating to `SIGKILL` when `forceKill == true`.
     public static func executePlan(
         _ plan: ProcessStopPlan,
         forceKill: Bool = false,
         graceTimeoutSeconds: TimeInterval = 1.2,
-        policyStore: GuardPolicyStore? = nil,
-        livenessLease: AppLivenessLease? = nil,
-        installer: IntegrationInstaller = IntegrationInstaller(),
         currentSnapshots: [AgentKind: AgentProcessSnapshot]? = nil
     ) -> ProcessStopResult {
-        var policySaved = false
-        var blockError: String?
-        var blockCoverage: String?
-
-        if plan.blockNewToolsFirst {
-            if let policyStore, let livenessLease,
-               livenessLease.lockFileURL == SecureStorage.appLiveLockURL(root: policyStore.rootDirectory) {
-                do {
-                    _ = try livenessLease.whileActive {
-                        try policyStore.update { snapshot in
-                            if plan.scope == .emergencyStopAll {
-                                snapshot.blockNewTools = true
-                            } else if let agent = plan.agent, !snapshot.blockedNewToolsAgents.contains(agent) {
-                                snapshot.blockedNewToolsAgents.append(agent)
-                            }
-                        }
-                    }
-                    policySaved = true
-                    let agents = plan.agent.map { [$0] } ?? HarnessDecisionEncoder.coverageMatrix.map(\.agent).filter { agent in
-                        currentSnapshots?[agent]?.isRunning == true || plan.targets.contains { $0.agent == agent }
-                            || installer.status(for: agent) != .notInstalled
-                    }
-                    let unavailable = agents.filter { agent in
-                        !HarnessDecisionEncoder.supportsPreToolBlocking(for: agent)
-                            || !installer.status(for: agent, requiresPreToolHook: true).isInstalled
-                    }
-                    if agents.isEmpty {
-                        blockCoverage = "No supported pre-tool hooks could be verified."
-                    } else if !unavailable.isEmpty {
-                        blockCoverage = "Blocking unavailable or unverified for \(unavailable.map(\.displayName).joined(separator: ", "))."
-                    }
-                } catch {
-                    blockError = error.localizedDescription
-                }
-            } else {
-                blockError = "Agent Guard could not activate the emergency policy."
-            }
-        }
-
         var verifiedTargets: [ProcessStopTarget] = []
         var terminatedPIDs: [Int32] = []
         var failedOrSkipped: [ProcessStopFailure] = []
-
-        guard blockError == nil else {
-            return ProcessStopResult(scope: plan.scope, agent: plan.agent, emergencyPolicySaved: false,
-                                     terminatedPIDs: [], stillRunning: plan.targets, failedOrSkipped: [],
-                                     blockErrorMessage: blockError, blockCoverageMessage: nil)
-        }
 
         let currentPlan: ProcessStopPlan? = currentSnapshots.map { snapshots in
             let worker = plan.scope == .singleWorker ? plan.targets.last.flatMap { target in
@@ -427,12 +373,9 @@ public enum ProcessControl {
         return ProcessStopResult(
             scope: plan.scope,
             agent: plan.agent,
-            emergencyPolicySaved: policySaved,
             terminatedPIDs: Array(Set(terminatedPIDs)).sorted(),
             stillRunning: pending,
-            failedOrSkipped: failedOrSkipped,
-            blockErrorMessage: blockError,
-            blockCoverageMessage: blockCoverage
+            failedOrSkipped: failedOrSkipped
         )
     }
 

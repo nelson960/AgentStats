@@ -25,6 +25,7 @@ public enum HookGuardEvaluator {
         rawStdinData: Data,
         guardRootDirectory: URL = SecureStorage.defaultRootDirectory(),
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        observedProcessID: Int32? = nil,
         now: Date = Date(),
         requireLiveApp: Bool = true
     ) -> HookGuardOutcome {
@@ -38,7 +39,7 @@ public enum HookGuardEvaluator {
 
         let loadedPolicy = try? policyStore.loadValidated()
         if loadedPolicy == nil, protectMarkerExists,
-           markerRequiresDenial(markerURL, agent: agent),
+           markerRequiresDenial(markerURL),
            HarnessDecisionEncoder.isPreToolHook(hookEventHint) {
             return failClosed(
                 agent: agent, hookEvent: hookEventHint, now: now,
@@ -50,19 +51,19 @@ public enum HookGuardEvaluator {
         // Never block or interfere when the AgentStats app is not running (quit, force-quit, or crash).
         if !isAppLive {
             policy.mode = .monitor
-            policy.blockNewTools = false
-            policy.blockedNewToolsAgents = []
+            policy.blockedSessions = []
+            policy.readOnlySessions = []
             policy.protectionFailMode = .failOpen
         }
 
         guard rawStdinData.count <= 262_144,
               let payload = try? JSONSerialization.jsonObject(with: rawStdinData) as? [String: Any],
-              let normalized = EventNormalizer.normalize(agent: agent, hookEventHint: hookEventHint, json: payload, receivedAt: now),
-              !HarnessDecisionEncoder.isPreToolHook(hookEventHint) || normalized.phase == .toolStart
+              let normalizedRaw = EventNormalizer.normalize(agent: agent, hookEventHint: hookEventHint, json: payload, receivedAt: now),
+              !HarnessDecisionEncoder.isPreToolHook(hookEventHint) || normalizedRaw.phase == .toolStart
         else {
             // Malformed hook payload failure handling depends on whether live Protect fail-closed is active.
             if isAppLive,
-               (policy.mode == .protect || policy.isNewToolsBlocked(for: agent)),
+               policy.effectiveProtectionActive,
                policy.effectiveFailMode == .failClosed,
                HarnessDecisionEncoder.isPreToolHook(hookEventHint)
             {
@@ -73,6 +74,9 @@ public enum HookGuardEvaluator {
             }
             return HookGuardOutcome(responseAction: .passThrough, annotatedEnvelope: nil, shouldAppendToSpool: false)
         }
+        // Explicitly ignore any agent-supplied self-authorization claim (`approved`, `bypassGuard`, etc.);
+        // authorization derives from the local policy and scoped exception store.
+        let normalized = normalizedRaw.withObservedProcess(observedProcessID)
 
         var evalContext = SecurityEvaluationContext.from(envelope: normalized, homeDirectory: homeDirectory)
         // Extract full untruncated command or paths from raw JSON so long commands cannot push risky flags past truncation.
@@ -101,18 +105,21 @@ public enum HookGuardEvaluator {
             )
         }
 
-        let (finalResult, incident) = SecurityRuleEngine.evaluate(context: evalContext, policy: policy) { ruleID, resource, operation in
-            ExceptionStore(rootDirectory: guardRootDirectory).consumeMatchingException(
-                agent: evalContext.agent,
-                sessionID: evalContext.sessionID,
-                operation: operation,
-                candidateResources: [resource],
-                matchedRuleIDs: [ruleID],
-                workspacePath: evalContext.workspacePath,
-                homeDirectory: homeDirectory,
-                now: now
-            )
-        }
+        let exceptionStore = ExceptionStore(rootDirectory: guardRootDirectory)
+        let (finalResult, incident) = SecurityRuleEngine.evaluate(
+            context: evalContext,
+            policy: policy,
+            consumeExceptionsAtomic: { requirements in
+                exceptionStore.consumeMatchingExceptionsAtomic(
+                    requirements,
+                    agent: evalContext.agent,
+                    sessionID: evalContext.sessionID,
+                    workspacePath: evalContext.workspacePath,
+                    homeDirectory: homeDirectory,
+                    now: now
+                )
+            }
+        )
 
         var decisionIncident = finalResult.isDenied || finalResult.matchedExceptionID != nil ? incident : nil
         if var value = decisionIncident {
@@ -130,39 +137,10 @@ public enum HookGuardEvaluator {
         }
         let annotated: HookEnvelope
         if let decisionIncident {
-            annotated = HookEnvelope(
-                version: normalized.version,
-                id: normalized.id,
-                receivedAt: normalized.receivedAt,
-                agent: normalized.agent,
-                agentName: normalized.agentName,
-                hookEvent: normalized.hookEvent,
-                phase: normalized.phase,
-                sessionID: normalized.sessionID,
-                toolCallID: normalized.toolCallID,
-                toolName: normalized.toolName,
-                category: normalized.category,
-                activeTitle: normalized.activeTitle,
-                completedTitle: normalized.completedTitle,
-                summary: normalized.summary,
-                model: normalized.model,
-                turnID: normalized.turnID,
-                reportedDuration: normalized.reportedDuration,
-                argumentsSummary: normalized.argumentsSummary,
-                workingDirectory: normalized.workingDirectory,
-                exitCode: normalized.exitCode,
-                errorMessage: denialReason ?? normalized.errorMessage,
-                isInterrupt: finalResult.isDenied || normalized.isInterrupt,
-                source: normalized.source,
-                sourceDetail: normalized.sourceDetail,
-                processID: normalized.processID,
-                fileOperations: normalized.fileOperations,
-                formattedCommand: normalized.formattedCommand,
-                reportedHostname: normalized.reportedHostname,
-                securityBlocked: finalResult.isDenied,
-                securityRuleID: decisionIncident.ruleID,
-                securityIncidentID: decisionIncident.incidentID,
-                hookIncident: decisionIncident
+            annotated = normalized.withSecurityAnnotation(
+                denialReason: denialReason,
+                isDenied: finalResult.isDenied,
+                incident: decisionIncident
             )
         } else {
             annotated = normalized
@@ -187,15 +165,11 @@ public enum HookGuardEvaluator {
                                 annotatedEnvelope: envelope, shouldAppendToSpool: true)
     }
 
-    private static func markerRequiresDenial(_ markerURL: URL, agent: AgentKind) -> Bool {
+    private static func markerRequiresDenial(_ markerURL: URL) -> Bool {
         guard let data = try? SecureStorage.readUserFile(markerURL, maximumBytes: 4096),
               let text = String(data: data, encoding: .utf8) else { return true }
         let fields = text.split(separator: "\n")
-        guard !fields.contains("failMode=fail_open") else { return false }
-        if let agents = fields.first(where: { $0.hasPrefix("agents=") }) {
-            return agents.dropFirst(7).split(separator: ",").contains(Substring(agent.rawValue))
-        }
-        return true
+        return !fields.contains("failMode=fail_open")
     }
 
     private static func extractRawHookFields(
