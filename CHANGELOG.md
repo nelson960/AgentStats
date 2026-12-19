@@ -2,6 +2,25 @@
 
 All notable changes to AgentStats are documented in this file.
 
+## [0.3.0] - Unreleased
+
+### Added
+
+- Session and subagent investigation, model information, reported token usage, and per-session activity in the unified Agent Guard window.
+- Optional macOS Endpoint Security observation and scoped enforcement of protected files, executables, and processes.
+- Optional Network Filter observation and explicit destination blocking.
+- Authenticated system policy storage, revision checks, and scoped session restrictions that preserve native harness security policies.
+- Configurable detailed history retention, source and attribution information, incident evidence links, and bulk alert acknowledgement.
+
+### Fixed
+
+- Simplified Guard to Monitor and Protect, with existing Warn preferences migrated to Monitor. Scoped session restrictions no longer activate unrelated global blocking.
+- Corrected process, session, token, network, and activity totals, including closed TCP sockets and exact recorded tool counts.
+- Improved permission-status reporting, hook recovery, secure SQLite persistence, deduplication, export filtering, and incident grouping.
+- Reduced background CPU and memory use by avoiding hidden-window rendering and expensive unnecessary history queries.
+- Corrected early Endpoint Security attribution for nested agents issuing authorization requests before process-lifecycle notifications arrive.
+- Clarified quit behavior and independent system-extension coverage. Updated Developer ID and universal build packaging.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added
@@ -39,6 +58,7 @@ All notable changes to AgentStats are documented in this file.
 
 - Initial release of AgentStats: macOS menu bar monitor for Claude Code, Codex, and Antigravity with live 60s activity graph, current/recent tool activity feeds, non-destructive hook setup (`event-forwarder`), and universal (`arm64` + `x86_64`) `.zip`/`.dmg` release packaging.
 
+[0.3.0]: https://github.com/nelson960/AgentStats/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/nelson960/AgentStats/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/nelson960/AgentStats/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/nelson960/AgentStats/releases/tag/v0.1.0

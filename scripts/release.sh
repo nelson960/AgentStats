@@ -171,8 +171,8 @@ tell application "Finder"
   set icon size of viewOpts to 112
   set text size of viewOpts to 13
   set background picture of viewOpts to bgPicture
-  set position of item "AgentStats.app" of dmgWindow to {165, 166}
-  set position of item "Applications" of dmgWindow to {455, 166}
+  set position of item "AgentStats.app" of dmgFolder to {165, 166}
+  set position of item "Applications" of dmgFolder to {455, 166}
   close dmgWindow
   open dmgFolder
   delay 0.5

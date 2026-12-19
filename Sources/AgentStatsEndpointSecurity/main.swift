@@ -478,7 +478,14 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
             } ?? []
             let trackedAgent: AgentKind? = lock.withLock {
                 guard !relevantTargets.isEmpty else { return nil }
-                if let tracked = trackedByPID[pid], tracked.pidVersion == version { return tracked.agent }
+                let actorPath = Self.esString(process.executable.pointee.path)
+                let tracked = trackedByPID[pid].flatMap { $0.pidVersion == version ? $0 : nil }
+                // The new executable can issue AUTH before its EXEC notification updates inherited lineage.
+                if let direct = ProcessMonitor.classifyAgent(name: URL(fileURLWithPath: actorPath).lastPathComponent,
+                                                             executablePath: actorPath, commandLine: nil) {
+                    return direct
+                }
+                if let tracked { return tracked.agent }
                 if msg.version >= 4 {
                     let parent = process.parent_audit_token
                     if let lineage = attributionFromTokenLocked(parent, nowMs: Int64(Date().timeIntervalSince1970 * 1000)) {
@@ -490,10 +497,6 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                             return lineage.agent
                         }
                     }
-                }
-                let actorPath = Self.esString(process.executable.pointee.path)
-                if let agent = ProcessMonitor.classifyAgent(name: URL(fileURLWithPath: actorPath).lastPathComponent, executablePath: actorPath, commandLine: nil) {
-                    return agent
                 }
                 return nil
             }
@@ -1530,9 +1533,22 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         let pidVer = audit_token_to_pidversion(proc.audit_token)
         let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
         return lock.withLock {
-            if let direct = trackedByPID[pid], direct.pidVersion == pidVer {
-                return direct
+            let executablePath = Self.esString(proc.executable.pointee.path)
+            let tracked = trackedByPID[pid].flatMap { $0.pidVersion == pidVer ? $0 : nil }
+            if let tracked, tracked.executablePath == executablePath { return tracked }
+            if let direct = ProcessMonitor.classifyAgent(name: URL(fileURLWithPath: executablePath).lastPathComponent,
+                                                         executablePath: executablePath, commandLine: nil) {
+                if let tracked, tracked.agent == direct { return tracked }
+                let parent = msgVersion >= 4 ? attributionFromTokenLocked(proc.parent_audit_token, nowMs: nowMs) : nil
+                let sameAgentParent = parent?.agent == direct ? parent : nil
+                return TrackedProcess(
+                    pid: pid, pidVersion: pidVer, parentPID: proc.ppid,
+                    parentPIDVersion: msgVersion >= 4 ? audit_token_to_pidversion(proc.parent_audit_token) : 0,
+                    rootPID: sameAgentParent?.rootPID ?? pid, rootPIDVersion: sameAgentParent?.rootPIDVersion ?? pidVer,
+                    agent: direct, executablePath: executablePath, startedAtMs: nowMs, lastSeenAtMs: nowMs
+                )
             }
+            if let tracked { return tracked }
             if msgVersion >= 4 {
                 let pTok = proc.parent_audit_token
                 let pPID = audit_token_to_pid(pTok)
