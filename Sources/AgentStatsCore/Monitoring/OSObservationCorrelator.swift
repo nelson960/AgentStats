@@ -752,10 +752,9 @@ public final class OSObservationCorrelator: @unchecked Sendable {
                 observedSessions[agent, default: []].insert(sid)
             }
             let tsMs = Int64((audio.timestamp.timeIntervalSince1970 * 1000.0).rounded())
-            let bucket = tsMs / 5000
             let item = ActivityHistoryItem(
                 id: "audio-\(agent.rawValue)-\(audio.pid)-\(audio.direction.rawValue)-\(tsMs)",
-                idempotencyKey: "audio|\(agent.rawValue)|\(audio.pid)|\(audio.direction.rawValue)|\(bucket)",
+                idempotencyKey: "audio|\(agent.rawValue)|\(audio.pid)|\(audio.direction.rawValue)|\(tsMs)",
                 recordKind: .processObservation,
                 timestamp: audio.timestamp,
                 completedAt: audio.timestamp,

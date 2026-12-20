@@ -19,6 +19,9 @@ All notable changes to AgentStats are documented in this file.
 - Improved permission-status reporting, hook recovery, secure SQLite persistence, deduplication, export filtering, and incident grouping.
 - Reduced background CPU and memory use by avoiding hidden-window rendering and expensive unnecessary history queries.
 - Corrected early Endpoint Security attribution for nested agents issuing authorization requests before process-lifecycle notifications arrive.
+- Corrected audio stream start detection for persistent audio clients and preserved separate starts in history.
+- Recognized Antigravity command exit status from its reported result metadata without retaining tool output.
+- Corrected storage-limit pruning so reusable database pages, obsolete search index segments, and transient WAL frames do not cause recent activity to be deleted unnecessarily.
 - Clarified quit behavior and independent system-extension coverage. Updated Developer ID and universal build packaging.
 
 ## [0.2.0] - 2026-12-07

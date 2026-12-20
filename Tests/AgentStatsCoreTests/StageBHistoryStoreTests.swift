@@ -799,6 +799,40 @@ final class StageBHistoryStoreTests: XCTestCase {
         XCTAssertTrue(store.verifySearchIntegrity())
     }
 
+    func testSizePruningReclaimsFreePagesWithoutDeletingRecentHistory() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = SecureStorage.historyDatabaseURL(root: root)
+        let store = try HistoryStore(databaseURL: url)
+        var connection: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &connection, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { sqlite3_close(connection) }
+        func pageBytes() throws -> UInt64 {
+            var statement: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(connection, "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size;", -1, &statement, nil), SQLITE_OK)
+            defer { sqlite3_finalize(statement) }
+            XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+            return UInt64(sqlite3_column_int64(statement, 0))
+        }
+        let now = Date()
+        func item(_ index: Int, at timestamp: Date, summary: String) -> ActivityHistoryItem {
+            ActivityHistoryItem(id: "prune-\(index)", idempotencyKey: "prune|\(index)", recordKind: .toolCall,
+                                timestamp: timestamp, agent: .codex, sessionID: "session", category: .shell,
+                                toolName: "Bash", title: "command \(index)", summary: summary, status: .completed, source: .harnessHook)
+        }
+        try store.upsertBatch([item(0, at: now, summary: "keep this recent activity"), item(1, at: now, summary: "keep this too")])
+        let cap = try pageBytes() + 256 * 1024
+        let expired = now.addingTimeInterval(-40 * 86_400)
+        try store.upsertBatch((2...501).map { item($0, at: expired, summary: String(repeating: "expired command \($0) ", count: 200)) })
+        XCTAssertGreaterThan(try pageBytes(), cap)
+
+        store.prune(retentionDays: 30, maxDatabaseBytes: cap)
+
+        XCTAssertEqual(Set(store.query(ActivityHistoryQuery(limit: 10)).items.map(\.id)), ["prune-0", "prune-1"])
+        XCTAssertLessThanOrEqual(try pageBytes(), cap)
+        XCTAssertTrue(store.verifySearchIntegrity())
+    }
+
     func testFilterRespectingExportsAndCSVNeutralizationAcrossAllDimensions() throws {
         let tmpRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("agentstats-export-\(UUID().uuidString)", isDirectory: true)

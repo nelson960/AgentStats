@@ -97,6 +97,7 @@ public struct AntigravityAdapter: AgentAdapter {
         )
 
         let exitCode = AdapterHelpers.extractExitCode(from: json)
+            ?? (phase == .toolComplete && toolName == "run_command" ? commandResultExitCode(json["result"]) : nil)
         let errorMsg = AdapterHelpers.extractErrorMessage(from: json)
         let isInterrupt = AdapterHelpers.boolValue(json, keys: ["is_interrupt", "cancelled"])
 
@@ -136,6 +137,22 @@ public struct AntigravityAdapter: AgentAdapter {
             formattedCommand: summaryInfo.formattedCommand,
             reportedHostname: summaryInfo.reportedHostname
         )
+    }
+
+    private func commandResultExitCode(_ result: Any?) -> Int? {
+        guard let result = result as? String else { return nil }
+        let lines = result.prefix(512).split(whereSeparator: \.isNewline)
+        let header: Substring
+        if lines.count >= 3, lines[0].hasPrefix("Created At: "), lines[1].hasPrefix("Completed At: ") {
+            header = lines[2]
+        } else {
+            guard let first = lines.first else { return nil }
+            header = first
+        }
+        // The harness prefixes command output with this status line.
+        let prefix = "Command exited with code "
+        guard header.hasPrefix(prefix), header.hasSuffix(".") else { return nil }
+        return Int(header.dropFirst(prefix.count).dropLast())
     }
 
     private func mapPhase(_ hookEvent: String) -> HookPhase {

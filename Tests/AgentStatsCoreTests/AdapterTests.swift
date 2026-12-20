@@ -252,4 +252,35 @@ final class AdapterTests: XCTestCase {
         XCTAssertEqual(strEnv.category, .file)
         XCTAssertEqual(strEnv.summary, "Sources/App.swift")
     }
+
+    func testAntigravityCommandResultExitStatusAndPrivacy() throws {
+        var payload: [String: Any] = [
+            "hookEventName": "PostToolUse",
+            "conversationId": "test",
+            "toolCall": ["id": "command", "name": "run_command", "args": [
+                "CommandLine": "osascript -e 'tell application \"System Events\" to count processes'"
+            ]],
+            "error": "",
+            "result": "Created At: 2026-12-20T04:56:35+05:30\nCompleted At: 2026-12-20T04:56:38+05:30\nCommand exited with code 1.\n\nCommand output:\nPRIVATE_OUTPUT_MARKER"
+        ]
+        let failed = try XCTUnwrap(EventNormalizer.normalize(agent: .antigravity, hookEventHint: nil, json: payload))
+        XCTAssertEqual(failed.phase, .toolFail)
+        XCTAssertEqual(failed.exitCode, 1)
+        XCTAssertEqual(failed.category, .computerUse)
+        let encoded = try JSONEncoder().encode(failed)
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("PRIVATE_OUTPUT_MARKER"))
+
+        payload["result"] = "Command exited with code 0.\n\nCommand output:\nCommand exited with code 9."
+        let completed = try XCTUnwrap(EventNormalizer.normalize(agent: .antigravity, hookEventHint: nil, json: payload))
+        XCTAssertEqual(completed.phase, .toolComplete)
+        XCTAssertEqual(completed.exitCode, 0)
+
+        payload["result"] = "Command output:\nCommand exited with code 9."
+        let unreported = try XCTUnwrap(EventNormalizer.normalize(agent: .antigravity, hookEventHint: nil, json: payload))
+        XCTAssertNil(unreported.exitCode)
+        XCTAssertEqual(unreported.phase, .toolComplete)
+
+        payload["exit_code"] = 7
+        XCTAssertEqual(EventNormalizer.normalize(agent: .antigravity, hookEventHint: nil, json: payload)?.exitCode, 7)
+    }
 }

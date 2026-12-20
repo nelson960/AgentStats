@@ -43,111 +43,56 @@ public struct OSAudioObservation: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
-/// Event-driven macOS 14+ Core Audio process HAL observer.
-/// Tracks active audio input/output streams per PID without microphone permission or audio samples.
+/// Samples Core Audio process stream state alongside the existing process monitor.
+/// Records observed stream starts without microphone permission or audio samples.
 public final class CoreAudioMonitor: @unchecked Sendable {
-    private struct AudioProcessState: Equatable {
-        let bundleID: String?
-        let isRunningInput: Bool
-        let isRunningOutput: Bool
+    private struct AudioProcessState {
+        let objectID: AudioObjectID
+        let isRunningInput: Bool?
+        let isRunningOutput: Bool?
     }
 
     private let lock = NSLock()
     private let ownPID = ProcessInfo.processInfo.processIdentifier
     private var previousByPID: [Int32: AudioProcessState] = [:]
-    private var observedProcessObjectIDs: [AudioObjectID] = []
-    private var isStarted = false
-    private var onChangeCallback: (() -> Void)?
 
     public init() {}
 
-    deinit {
-        stop()
-    }
-
-    public func start(onChange: (@Sendable () -> Void)? = nil) {
-        lock.lock()
-        guard !isStarted else {
-            lock.unlock()
-            return
-        }
-        isStarted = true
-        onChangeCallback = onChange
-        lock.unlock()
-
-        if #available(macOS 14.0, *) {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyProcessObjectList,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectAddPropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject),
-                &addr,
-                DispatchQueue.global(qos: .utility)
-            ) { [weak self] _, _ in
-                self?.notifyChange()
-            }
-            refreshProcessListeners()
-        }
-    }
-
-    public func stop() {
-        lock.lock()
-        guard isStarted else {
-            lock.unlock()
-            return
-        }
-        isStarted = false
-        onChangeCallback = nil
-        observedProcessObjectIDs.removeAll()
-        previousByPID.removeAll()
-        lock.unlock()
-    }
-
-    private func notifyChange() {
-        refreshProcessListeners()
-        let cb = lock.withLock { onChangeCallback }
-        cb?()
-    }
-
-    private func refreshProcessListeners() {
-        guard #available(macOS 14.0, *) else { return }
-        let ids = currentAudioProcessObjectIDs()
-        lock.withLock {
-            let newSet = Set(ids)
-            let oldSet = Set(observedProcessObjectIDs)
-            guard newSet != oldSet else { return }
-            observedProcessObjectIDs = ids
-        }
-    }
-
-    /// Samples current audio HAL process states and emits transitions attributed to active agent PIDs.
+    /// Audio clients can start and stop streams while remaining in the HAL process list.
     public func sampleTransitions(
         agentByPID: [Int32: AgentKind],
         now: Date = Date()
     ) -> [OSAudioObservation] {
         guard #available(macOS 14.0, *) else { return [] }
-        let current = readCurrentAudioStates(excludingPID: ownPID)
-
         return lock.withLock {
+            previousByPID = previousByPID.filter { agentByPID[$0.key] != nil }
+            guard !agentByPID.isEmpty, let objectIDs = currentAudioProcessObjectIDs() else { return [] }
+
+            var current: [Int32: AudioProcessState] = [:]
             var transitions: [OSAudioObservation] = []
-            for (pid, state) in current {
-                guard agentByPID[pid] != nil else { continue }
-                let prev = previousByPID[pid]
-                if state.isRunningInput && prev?.isRunningInput != true {
+            for objectID in objectIDs {
+                guard let pid = readPID(objectID), pid != ownPID, agentByPID[pid] != nil else { continue }
+                let previous = previousByPID[pid].flatMap { $0.objectID == objectID ? $0 : nil }
+                let input = readBoolProperty(objectID, selector: kAudioProcessPropertyIsRunningInput) ?? previous?.isRunningInput
+                let output = readBoolProperty(objectID, selector: kAudioProcessPropertyIsRunningOutput) ?? previous?.isRunningOutput
+                current[pid] = AudioProcessState(objectID: objectID, isRunningInput: input, isRunningOutput: output)
+                let startedInput = input == true && previous?.isRunningInput != true
+                let startedOutput = output == true && previous?.isRunningOutput != true
+                guard startedInput || startedOutput else { continue }
+                let bundleID = readStringProperty(objectID, selector: kAudioProcessPropertyBundleID)
+                if startedInput {
                     transitions.append(OSAudioObservation(
                         pid: pid,
-                        bundleID: state.bundleID,
+                        bundleID: bundleID,
                         direction: .input,
                         isRunning: true,
                         timestamp: now
                     ))
                 }
-                if state.isRunningOutput && prev?.isRunningOutput != true {
+                if startedOutput {
                     transitions.append(OSAudioObservation(
                         pid: pid,
-                        bundleID: state.bundleID,
+                        bundleID: bundleID,
                         direction: .output,
                         isRunning: true,
                         timestamp: now
@@ -160,53 +105,39 @@ public final class CoreAudioMonitor: @unchecked Sendable {
     }
 
     @available(macOS 14.0, *)
-    private func currentAudioProcessObjectIDs() -> [AudioObjectID] {
+    private func currentAudioProcessObjectIDs() -> [AudioObjectID]? {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
         var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr,
-              size > 0 else {
-            return []
-        }
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr else { return nil }
+        guard size > 0 else { return [] }
         let count = Int(size) / MemoryLayout<AudioObjectID>.size
         var ids = [AudioObjectID](repeating: 0, count: count)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else {
-            return []
+            return nil
         }
-        return ids
+        return Array(ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
     }
 
     @available(macOS 14.0, *)
-    private func readCurrentAudioStates(excludingPID: Int32) -> [Int32: AudioProcessState] {
-        var result: [Int32: AudioProcessState] = [:]
-        for objID in currentAudioProcessObjectIDs() {
-            var pidAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioProcessPropertyPID,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var pid: pid_t = 0
-            var pidSize = UInt32(MemoryLayout<pid_t>.size)
-            guard AudioObjectGetPropertyData(objID, &pidAddr, 0, nil, &pidSize, &pid) == noErr,
-                  pid > 0, pid != excludingPID else {
-                continue
-            }
-
-            let isInput = readBoolProperty(objID, selector: kAudioProcessPropertyIsRunningInput)
-            let isOutput = readBoolProperty(objID, selector: kAudioProcessPropertyIsRunningOutput)
-            guard isInput || isOutput else { continue }
-
-            let bundleID = readStringProperty(objID, selector: kAudioProcessPropertyBundleID)
-            result[pid] = AudioProcessState(bundleID: bundleID, isRunningInput: isInput, isRunningOutput: isOutput)
-        }
-        return result
+    private func readPID(_ objectID: AudioObjectID) -> pid_t? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var pid: pid_t = 0
+        var size = UInt32(MemoryLayout<pid_t>.size)
+        guard AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, &pid) == noErr,
+              pid > 0 else { return nil }
+        return pid
     }
 
     @available(macOS 14.0, *)
-    private func readBoolProperty(_ objID: AudioObjectID, selector: AudioObjectPropertySelector) -> Bool {
+    private func readBoolProperty(_ objID: AudioObjectID, selector: AudioObjectPropertySelector) -> Bool? {
         var addr = AudioObjectPropertyAddress(
             mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -215,7 +146,7 @@ public final class CoreAudioMonitor: @unchecked Sendable {
         var value: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
         guard AudioObjectGetPropertyData(objID, &addr, 0, nil, &size, &value) == noErr else {
-            return false
+            return nil
         }
         return value != 0
     }

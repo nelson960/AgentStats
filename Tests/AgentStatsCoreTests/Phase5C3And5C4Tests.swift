@@ -283,6 +283,32 @@ final class Phase5C3And5C4Tests: XCTestCase {
         }))
     }
 
+    func testSeparateAudioStartsPersistWithoutDuplicatingReplay() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let observations = [0.0, 3.0].map {
+            OSAudioObservation(pid: 400, direction: .output, isRunning: true, timestamp: start.addingTimeInterval($0))
+        }
+        let process = AgentProcessSnapshot(agent: .codex, rootPIDs: [400], rootProcesses: [
+            ObservedProcess(pid: 400, parentPID: 1, name: "codex")
+        ])
+        let result = OSObservationCorrelator().process(
+            esBatch: nil, neBatch: nil, audioObservations: observations,
+            snapshot: EventStoreSnapshot(), processSnapshots: [.codex: process],
+            disabledAgents: [], policy: .defaultPolicy(), correlator: ActivityCorrelator(),
+            now: start.addingTimeInterval(4)
+        )
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try HistoryStore(databaseURL: directory.appendingPathComponent("history.sqlite"))
+        try store.upsertBatch(result.historyItems)
+        try store.upsertBatch(result.historyItems)
+        let items = store.query(ActivityHistoryQuery(limit: 10)).items
+        XCTAssertEqual(items.count, 2)
+        XCTAssertEqual(Set(items.map(\.timestamp)), Set(observations.map(\.timestamp)))
+        XCTAssertTrue(items.allSatisfy { $0.category == .media && $0.verificationState == .osObserved })
+    }
+
     func testUIQueryFiltersWorkspaceDeviceExemptionAndCSVExport() throws {
         XCTAssertEqual(ToolCategory.media.summaryBucket, .other)
         XCTAssertEqual(ToolCategory.systemSecurity.summaryBucket, .other)

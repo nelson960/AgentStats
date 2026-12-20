@@ -41,7 +41,15 @@ The extension approval and the actual network filter configuration are managed s
 
 ## Screenshots
 
-The current interface supports light, dark, and system appearance. The screenshots below show the Settings and Agent Guard interface during local qualification, including synthetic blocked-operation evidence and observation diagnostics.
+The current interface supports light, dark, and system appearance. This animated walkthrough shows a new disposable file appearing in the live Activity Log, its macOS-observed evidence, and a previously verified blocked-operation incident.
+
+<div align="center">
+  <img src="docs/assets/agentstats-demo.gif" alt="AgentStats live Activity Log and Agent Guard incident walkthrough" width="900" />
+</div>
+
+[View the full-resolution Activity Log screenshot](docs/assets/screenshot-activity.png).
+
+The following screenshots show the current Settings and Agent Guard interface using synthetic qualification evidence.
 
 <table>
   <tr>
@@ -66,6 +74,8 @@ The current interface supports light, dark, and system appearance. The screensho
 
 Antigravity sends tool starts and completions through hooks. AgentStats follows the documented decision format. Pre-tool blocking in the Antigravity desktop app remains unverified. Claude Code and Codex CLI hook blocking has been verified through actual harness operations. Codex Desktop hook enforcement depends on the installed version, hook configuration, and trust approval. [Antigravity hook documentation](https://antigravity.google/docs/hooks/)
 
+Browser automation, computer use, app control, screen capture, clipboard, and remote tool activity can appear as distinct categories in the Activity Log when the agent reports identifiable operations. Independent macOS observations can contribute process, file, network, system-service, and sampled audio stream starts. Short audio streams between process refreshes may be missed. Coverage depends on available metadata and process attribution. AgentStats does not capture screen pixels, record audio, or provide a complete record of interactions inside other apps. Native harness and macOS permissions can prevent requested app interactions.
+
 ---
 
 ## Features & Requirements
@@ -77,7 +87,7 @@ Antigravity sends tool starts and completions through hooks. AgentStats follows 
 - **Session and token observability** including reported model, provider, token usage, turns, subagents, and session lifecycle when available
 - **Monitor and Protect modes** with optional independent Endpoint Security and Network Filter coverage
 - **Non-destructive hook setup** with automatic `.agentstats.bak` backups and **Launch at Login**
-- **Requires** macOS 14.0 (Sonoma)+ on Apple Silicon or Intel (universal binary)
+- **Requires** macOS 14.0 (Sonoma)+ (universal Apple Silicon and Intel binary). Release qualification has been performed on Apple Silicon; native Intel and macOS 14 runtime compatibility remain unverified.
 
 ---
 

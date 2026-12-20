@@ -9,3 +9,5 @@ Current and historical documentation assets for [README.md](../../README.md):
 | `screenshot-dark.png` | AgentStats v0.2.0 popover UI in Dark Mode (historical) |
 | `screenshot-settings.png` | AgentStats v0.3.0 Settings showing integrations, Guard modes, and optional macOS observation |
 | `screenshot-guard.png` | AgentStats v0.3.0 Agent Guard showing synthetic qualification incidents and their evidence |
+| `screenshot-activity.png` | AgentStats v0.3.0 Activity Log showing actual macOS-observed creation of a disposable file |
+| `agentstats-demo.gif` | Animated walkthrough assembled from actual build-20 window captures, showing a new disposable file arriving, its observed evidence, and a prior synthetic blocking test |

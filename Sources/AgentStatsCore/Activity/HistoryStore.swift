@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import OSLog
 import SQLite3
 
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -3075,64 +3076,80 @@ public final class HistoryStore: @unchecked Sendable {
         let cutoffLongMs = Self.toMs(Date().addingTimeInterval(-Double(longDays) * 86_400))
         var deletedAny = false
 
-        func pruneChunks(_ sql: String, cutoff: Int64) {
+        func pruneChunks(_ sql: String, cutoff: Int64) throws {
             while true {
                 var removed = 0
-                do {
-                    try transactionLocked(db: db) {
-                        let stmt = try prepareLocked(sql, db: db)
-                        defer { sqlite3_finalize(stmt) }
-                        sqlite3_bind_int64(stmt, 1, cutoff)
-                        try stepDoneLocked(stmt, db: db)
-                        removed = Int(sqlite3_changes(db))
-                    }
-                } catch {
-                    break
+                try transactionLocked(db: db) {
+                    let stmt = try prepareLocked(sql, db: db)
+                    defer { sqlite3_finalize(stmt) }
+                    sqlite3_bind_int64(stmt, 1, cutoff)
+                    try stepDoneLocked(stmt, db: db)
+                    removed = Int(sqlite3_changes(db))
                 }
                 if removed > 0 { deletedAny = true }
                 if removed < 1000 { break }
             }
         }
 
-        pruneChunks("DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE timestamp_ms < ? ORDER BY timestamp_ms ASC LIMIT 1000);", cutoff: cutoffDetailedMs)
-        pruneChunks("DELETE FROM security_incidents WHERE rowid IN (SELECT rowid FROM security_incidents WHERE last_seen_ms < ? ORDER BY last_seen_ms ASC LIMIT 1000);", cutoff: cutoffLongMs)
-        pruneChunks("DELETE FROM sessions WHERE rowid IN (SELECT rowid FROM sessions WHERE last_activity_ms < ? ORDER BY last_activity_ms ASC LIMIT 1000);", cutoff: cutoffLongMs)
-        pruneChunks("DELETE FROM user_turns WHERE rowid IN (SELECT rowid FROM user_turns WHERE started_ms < ? ORDER BY started_ms ASC LIMIT 1000);", cutoff: cutoffLongMs)
-        pruneChunks("DELETE FROM model_invocations WHERE rowid IN (SELECT rowid FROM model_invocations WHERE started_ms < ? ORDER BY started_ms ASC LIMIT 1000);", cutoff: cutoffLongMs)
-
-        // Enforce total SQLite + WAL + SHM size ceiling by trimming oldest events in 1,000-row chunks if needed
-        let currentSize: () -> UInt64 = {
-            let paths = [self.databaseURL.path, self.databaseURL.path + "-wal", self.databaseURL.path + "-shm"]
-            return paths.reduce(0) { sum, path in
-                sum + ((try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.uint64Value ?? 0)
+        func pageUsage() throws -> (total: UInt64, free: UInt64, size: UInt64) {
+            let stmt = try prepareLocked("SELECT page_count, freelist_count, page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size;", db: db)
+            defer { sqlite3_finalize(stmt) }
+            let result = sqlite3_step(stmt)
+            guard result == SQLITE_ROW else { throw sqliteError(db, result: result) }
+            let total = sqlite3_column_int64(stmt, 0)
+            let free = sqlite3_column_int64(stmt, 1)
+            let size = sqlite3_column_int64(stmt, 2)
+            guard total >= free, free >= 0, size > 0 else {
+                throw NSError(domain: "AgentStats.HistoryStore", code: Int(SQLITE_CORRUPT),
+                              userInfo: [NSLocalizedDescriptionKey: "Invalid database page usage"])
             }
+            return (UInt64(total), UInt64(free), UInt64(size))
         }
-        var iterations = 0
-        while currentSize() > maxDatabaseBytes && iterations < 64 {
-            iterations += 1
-            var removed = 0
-            do {
+
+        do {
+            try pruneChunks("DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE timestamp_ms < ? ORDER BY timestamp_ms ASC LIMIT 1000);", cutoff: cutoffDetailedMs)
+            try pruneChunks("DELETE FROM security_incidents WHERE rowid IN (SELECT rowid FROM security_incidents WHERE last_seen_ms < ? ORDER BY last_seen_ms ASC LIMIT 1000);", cutoff: cutoffLongMs)
+            try pruneChunks("DELETE FROM sessions WHERE rowid IN (SELECT rowid FROM sessions WHERE last_activity_ms < ? ORDER BY last_activity_ms ASC LIMIT 1000);", cutoff: cutoffLongMs)
+            try pruneChunks("DELETE FROM user_turns WHERE rowid IN (SELECT rowid FROM user_turns WHERE started_ms < ? ORDER BY started_ms ASC LIMIT 1000);", cutoff: cutoffLongMs)
+            try pruneChunks("DELETE FROM model_invocations WHERE rowid IN (SELECT rowid FROM model_invocations WHERE started_ms < ? ORDER BY started_ms ASC LIMIT 1000);", cutoff: cutoffLongMs)
+
+            // Reusable pages and duplicate WAL frames do not represent retained history.
+            var usage = try pageUsage()
+            let maxPages = maxDatabaseBytes / usage.size
+            if usage.total - usage.free > maxPages {
+                // FTS5 deletions may leave mergeable segments even after their content is gone.
+                try executeSQLLocked("INSERT INTO events_fts(events_fts) VALUES('optimize');")
+                usage = try pageUsage()
+            }
+            var iterations = 0
+            while usage.total - usage.free > maxPages && iterations < 64 {
+                iterations += 1
+                var removed = 0
                 try transactionLocked(db: db) {
                     try executeSQLLocked("DELETE FROM events WHERE rowid IN (SELECT rowid FROM events ORDER BY timestamp_ms ASC LIMIT 1000);")
                     removed = Int(sqlite3_changes(db))
                 }
-            } catch {
-                break
+                if removed > 0 { deletedAny = true }
+                usage = try pageUsage()
+                if removed > 0 && usage.total - usage.free > maxPages {
+                    try executeSQLLocked("INSERT INTO events_fts(events_fts) VALUES('optimize');")
+                    usage = try pageUsage()
+                }
+                if removed < 1000 { break }
             }
-            if removed > 0 {
-                deletedAny = true
-                _ = try? executeSQLLocked("PRAGMA wal_checkpoint(TRUNCATE);")
-            }
-            if removed < 1000 { break }
-        }
 
-        let walSize = (try? FileManager.default.attributesOfItem(atPath: self.databaseURL.path + "-wal")[.size] as? NSNumber)?.uint64Value ?? 0
-        if deletedAny {
-            _ = try? executeSQLLocked("PRAGMA incremental_vacuum(64);")
-            _ = try? executeSQLLocked("PRAGMA wal_checkpoint(TRUNCATE);")
-            _ = try? executeSQLLocked("PRAGMA optimize;")
-        } else if walSize > UInt64(Self.retainedWALBytes) {
-            _ = try? executeSQLLocked("PRAGMA wal_checkpoint(TRUNCATE);")
+            let excessPages = usage.total > maxPages ? usage.total - maxPages : 0
+            let reclaimPages = min(usage.free, max(excessPages, deletedAny ? 64 : 0))
+            if reclaimPages > 0 {
+                try executeSQLLocked("PRAGMA incremental_vacuum(\(reclaimPages));")
+            }
+            if deletedAny { try executeSQLLocked("PRAGMA optimize;") }
+            let walSize = (try? FileManager.default.attributesOfItem(atPath: databaseURL.path + "-wal")[.size] as? NSNumber)?.uint64Value ?? 0
+            if deletedAny || reclaimPages > 0 || walSize > UInt64(Self.retainedWALBytes) {
+                try executeSQLLocked("PRAGMA wal_checkpoint(TRUNCATE);")
+            }
+        } catch {
+            Logger(subsystem: "com.agentstats", category: "HistoryStore").error("History pruning failed: \(error.localizedDescription, privacy: .private)")
         }
         cleanupExpiredMigrationBackup(near: databaseURL)
         Self.pruneBackups(in: backupDirectoryURL, maxBackups: Self.defaultMaxBackupCount, retentionDays: detailedDays)

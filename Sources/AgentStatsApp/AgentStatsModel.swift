@@ -65,7 +65,6 @@ public final class AgentStatsModel: ObservableObject {
     private let collector: EventCollector
     private let processMonitor: ProcessMonitor
     private let coreAudioMonitor = CoreAudioMonitor()
-    private var isCoreAudioDirty = true
     private let installer: IntegrationInstaller
     private let integrationQueue = DispatchQueue(label: "com.agentstats.integrations", qos: .utility)
     private var activePublicSockets: Set<String> = []
@@ -340,11 +339,6 @@ public final class AgentStatsModel: ObservableObject {
         }
         refreshProcessSnapshots()
         scheduleSnapshotRefresh()
-        coreAudioMonitor.start { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.isCoreAudioDirty = true
-            }
-        }
         restartTimers()
         registerWakeObserver()
         registerTerminateObserver()
@@ -356,7 +350,6 @@ public final class AgentStatsModel: ObservableObject {
         guard !hasPreparedTermination else { return nil }
         hasPreparedTermination = true
         livenessLease?.release()
-        coreAudioMonitor.stop()
         collector.stop()
         processTimer?.invalidate()
         processTimer = nil
@@ -1587,12 +1580,23 @@ public final class AgentStatsModel: ObservableObject {
         let monitor = processMonitor
         let home = installer.homeDirectory
         let disabled = preferences.disabledHookAgents
+        let audioMonitor = coreAudioMonitor
+        let monitorAudio = !guardPolicy.isMonitoringPaused
         let enabledNetworkAgents = Set([AgentKind.claudeCode, .codex, .antigravity]).subtracting(disabled)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let sampled = monitor.sampleAgents(networkAgents: enabledNetworkAgents) { proc in
                 guard let kind = ProcessMonitor.classifyAgent(proc), !disabled.contains(kind) else { return nil }
                 return kind
             }
+            var audioAgentByPID: [Int32: AgentKind] = [:]
+            if monitorAudio {
+                for (agent, snapshot) in sampled where !disabled.contains(agent) {
+                    for process in snapshot.allObservedProcesses {
+                        audioAgentByPID[process.pid] = agent
+                    }
+                }
+            }
+            let sampledAudio = audioMonitor.sampleTransitions(agentByPID: audioAgentByPID)
             let liveClaude = disabled.contains(.claudeCode) ? [] : ModelTranscriptReader.liveClaudeSessionIDs(in: home)
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1602,12 +1606,12 @@ public final class AgentStatsModel: ObservableObject {
                 self.refreshTranscriptModels(in: sampled)
                 self.evaluateSocketAlerts(in: sampled)
                 self.rebuildDerivedState(now: Date())
-                self.pollOSExtensionDeltas(from: sampled)
+                self.pollOSExtensionDeltas(from: sampled, audioObservations: sampledAudio)
             }
         }
     }
 
-    private func pollOSExtensionDeltas(from sampled: [AgentKind: AgentProcessSnapshot]) {
+    private func pollOSExtensionDeltas(from sampled: [AgentKind: AgentProcessSnapshot], audioObservations: [OSAudioObservation]) {
         guard !hasPreparedTermination,
               !guardPolicy.isMonitoringPaused || extensionController.esSnapshot?.authorizationActive == true || extensionController.neSnapshot?.destinationBlockingActive == true else { return }
         let disabled = preferences.disabledHookAgents
@@ -1642,20 +1646,10 @@ public final class AgentStatsModel: ObservableObject {
             userHomeDirectory: installer.homeDirectory.path,
             sensitivePatterns: sensitivePatterns
         )
-        let shouldSampleAudio = !guardPolicy.isMonitoringPaused && isCoreAudioDirty
-        if shouldSampleAudio { isCoreAudioDirty = false }
-        let sampledAudio: [OSAudioObservation] = if shouldSampleAudio {
-            {
-                var agentByPID: [Int32: AgentKind] = [:]
-                for (agent, snap) in sampled where !disabled.contains(agent) {
-                    for proc in snap.allObservedProcesses {
-                        agentByPID[proc.pid] = agent
-                    }
-                }
-                return coreAudioMonitor.sampleTransitions(agentByPID: agentByPID)
-            }()
-        } else {
-            []
+        if !guardPolicy.isMonitoringPaused && !audioObservations.isEmpty {
+            collector.ingestOSObservations(
+                esBatch: nil, neBatch: nil, processSnapshots: sampled, audioObservations: audioObservations
+            )
         }
 
         Task { @MainActor [weak self] in
@@ -1676,12 +1670,11 @@ public final class AgentStatsModel: ObservableObject {
                     self.rebuildDerivedState(now: Date())
                 }
             }
-            if esBatch != nil || neBatch != nil || !sampledAudio.isEmpty {
+            if esBatch != nil || neBatch != nil {
                 self.collector.ingestOSObservations(
                     esBatch: esBatch,
                     neBatch: neBatch,
-                    processSnapshots: self.processSnapshots,
-                    audioObservations: sampledAudio
+                    processSnapshots: self.processSnapshots
                 ) { [weak self] committed in
                     Task { @MainActor [weak self] in
                         self?.extensionController.completeObservationDeltas(esBatch: esBatch, neBatch: neBatch, committed: committed)
