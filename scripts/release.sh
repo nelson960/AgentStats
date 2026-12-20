@@ -27,6 +27,14 @@ if [ "${REQUIRE_NOTARIZATION:-0}" = "1" ] &&
   exit 1
 fi
 
+if [ -n "${DEVELOPER_ID_APP:-}" ] && [ "${#NOTARY_ARGS[@]}" -gt 0 ]; then
+  if ! notary_preflight_err="$(xcrun notarytool history "${NOTARY_ARGS[@]}" 2>&1 >/dev/null)"; then
+    echo "$notary_preflight_err" >&2
+    echo "Error: Could not access notarization credentials before building. Unlock your macOS Keychain and verify the configured notarytool profile." >&2
+    exit 1
+  fi
+fi
+
 export BUILD_UNIVERSAL="${BUILD_UNIVERSAL:-1}"
 APP_BUNDLE="$ROOT_DIR/build/AgentStats.app"
 OUT_APP_BUNDLE="$APP_BUNDLE" "$ROOT_DIR/scripts/build_app.sh"
@@ -93,7 +101,17 @@ NOTARIZED="no"
 notarize_item() {
   local target_path="$1"
   local result="$WORK_TMP/notary-result.json"
-  xcrun notarytool submit "$target_path" "${NOTARY_ARGS[@]}" --wait --output-format json > "$result"
+  local err_log="$WORK_TMP/notary-error.log"
+  local rc=0
+  echo "Submitting $(basename "$target_path") for Apple notarization..."
+  xcrun notarytool submit "$target_path" "${NOTARY_ARGS[@]}" --wait --output-format json > "$result" 2> "$err_log" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    cat "$err_log" >&2
+    if [ "$rc" -eq 69 ] && grep -q "No Keychain password item found" "$err_log"; then
+      echo "Error: notarytool could not read the Keychain profile (exit 69). This also happens if the macOS Keychain locks mid-build (-25308). Unlock your Keychain and retry." >&2
+    fi
+    return "$rc"
+  fi
   if [ "$(plutil -extract status raw -o - "$result")" != "Accepted" ]; then
     cat "$result" >&2
     echo "Error: Apple did not accept $(basename "$target_path") for notarization." >&2
@@ -113,6 +131,7 @@ if [ -n "${DEVELOPER_ID_APP:-}" ]; then
     notarize_item "$ZIP_PATH"
     echo "Stapling notarization ticket to AgentStats.app..."
     xcrun stapler staple "$APP_BUNDLE"
+    rm -rf "$DMG_STAGE/AgentStats.app"
     ditto "$APP_BUNDLE" "$DMG_STAGE/AgentStats.app"
     rm -f "$ZIP_PATH"
     ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
@@ -215,20 +234,13 @@ if [ -n "${DEVELOPER_ID_APP:-}" ]; then
   fi
 fi
 
-if [ "${REQUIRE_NOTARIZATION:-0}" = "1" ]; then
-  ZIP_CHECK="$WORK_TMP/zip-check"
-  ditto -x -k "$ZIP_PATH" "$ZIP_CHECK"
-  codesign --verify --deep --strict --all-architectures "$ZIP_CHECK/AgentStats.app"
-  xcrun stapler validate "$ZIP_CHECK/AgentStats.app"
-  xcrun stapler validate "$DMG_PATH"
-  spctl --assess --type execute --verbose "$ZIP_CHECK/AgentStats.app"
-  spctl --assess --type open --context context:primary-signature --verbose "$DMG_PATH"
-fi
-
 (
   cd "$WORK_TMP"
   shasum -a 256 "$(basename "$ZIP_PATH")" "$(basename "$DMG_PATH")" > "$(basename "$SHA_PATH")"
 )
+if [ "${REQUIRE_NOTARIZATION:-0}" = "1" ]; then
+  "$ROOT_DIR/scripts/verify_release.sh" "$WORK_TMP"
+fi
 mkdir -p "$DIST_DIR"
 mv "$ZIP_PATH" "$DMG_PATH" "$SHA_PATH" "$DIST_DIR/"
 

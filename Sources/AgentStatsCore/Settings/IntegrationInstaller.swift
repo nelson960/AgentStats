@@ -115,32 +115,44 @@ public struct IntegrationInstaller: Sendable {
     public func codexHookReadiness() -> CodexHookReadiness {
         guard agentDirectoryExists(for: .codex) else { return .unavailable }
         let configURL = homeDirectory.appendingPathComponent(".codex/config.toml")
-        guard let data = try? SecureStorage.readUserFile(configURL.resolvingSymlinksInPath(), maximumBytes: 4 * 1024 * 1024),
-              let content = String(data: data, encoding: .utf8) else {
-            return .ready
+        let fm = FileManager.default
+        let resolvedConfig = configURL.resolvingSymlinksInPath()
+        let content: String
+        if fm.fileExists(atPath: resolvedConfig.path) {
+            guard let data = try? SecureStorage.readUserFile(resolvedConfig, maximumBytes: 4 * 1024 * 1024),
+                  let decoded = String(data: data, encoding: .utf8) else {
+                return .unavailable
+            }
+            content = decoded
+        } else {
+            return containsInstalledHooks(for: .codex) ? .needsTrustApproval : .unavailable
         }
         let lines = content.components(separatedBy: .newlines)
         var inFeatures = false
+        var inPreToolTrustSection = false
         var bypassTrust = false
-        var hasHooksTrustState = false
+        var hasTrustedPreToolHook = false
         for raw in lines {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.isEmpty || line.hasPrefix("#") { continue }
             if line.hasPrefix("[") {
                 inFeatures = (line == "[features]")
-                if line.hasPrefix("[hooks.state.") && line.contains("hooks.json") {
-                    hasHooksTrustState = true
-                }
+                inPreToolTrustSection = line.hasPrefix("[hooks.state.")
+                    && line.contains("hooks.json")
+                    && line.localizedCaseInsensitiveContains("pre_tool_use")
                 continue
             }
-            if inFeatures && line.range(of: #"^codex_hooks\s*=\s*false\b"#, options: .regularExpression) != nil {
+            if inFeatures && line.range(of: #"^(?:codex_hooks|hooks)\s*=\s*false\b"#, options: .regularExpression) != nil {
                 return .featureDisabledInCodex
             }
             if line.range(of: #"^bypass_hook_trust\s*=\s*true\b"#, options: .regularExpression) != nil {
                 bypassTrust = true
             }
+            if inPreToolTrustSection && line.range(of: #"^trusted_hash\s*=\s*"[^"]+"\s*$"#, options: .regularExpression) != nil {
+                hasTrustedPreToolHook = true
+            }
         }
-        if containsInstalledHooks(for: .codex) && !hasHooksTrustState && !bypassTrust {
+        if containsInstalledHooks(for: .codex) && !hasTrustedPreToolHook && !bypassTrust {
             return .needsTrustApproval
         }
         return .ready

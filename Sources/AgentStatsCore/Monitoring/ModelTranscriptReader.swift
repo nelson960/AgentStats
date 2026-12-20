@@ -9,10 +9,9 @@ public enum ModelTranscriptReader {
         guard agent == .claudeCode || agent == .antigravity else { return nil }
         let claude = agent == .claudeCode
         let root = home.appendingPathComponent(claude ? ".claude/projects" : ".gemini/antigravity/brain")
-        let directories = children(of: root)
-            .filter { properties($0)?.isDirectory == true }
-            .sorted { modified($0) > modified($1) }
-            .prefix(24)
+        let allDirectories = children(of: root).filter { properties($0)?.isDirectory == true }
+        // Antigravity can append to a transcript without changing its conversation directory's mtime.
+        let directories = claude ? Array(allDirectories.sorted { modified($0) > modified($1) }.prefix(24)) : allDirectories
         let transcripts = directories.flatMap { directory -> [URL] in
             if claude {
                 return children(of: directory).filter { $0.pathExtension == "jsonl" }
@@ -82,6 +81,7 @@ public enum ModelTranscriptReader {
         loadWatermark: (String) -> TokenFileWatermark?,
         now: Date = Date(),
         maxFileBytesPerScan: UInt64 = 2 * 1024 * 1024,
+        retentionDays: Int = HistoryStore.defaultDetailedRetentionDays,
         includeCodexSessions: Bool = true,
         excludedCodexPaths: Set<String> = [],
         includedAgents: Set<AgentKind> = [.claudeCode, .codex, .antigravity],
@@ -89,7 +89,7 @@ public enum ModelTranscriptReader {
     ) -> (observations: [ParsedTokenObservation], watermarks: [TokenFileWatermark]) {
         var observations: [ParsedTokenObservation] = []
         var updatedWatermarks: [TokenFileWatermark] = []
-        let cutoff = now.addingTimeInterval(-30 * 86_400)
+        let cutoff = now.addingTimeInterval(-Double(max(1, retentionDays)) * 86_400)
 
         if includedAgents.contains(.claudeCode) {
             let claudeRoot = home.appendingPathComponent(".claude/projects", isDirectory: true)
@@ -126,14 +126,16 @@ public enum ModelTranscriptReader {
 
         if includedAgents.contains(.antigravity) {
             let agRoot = home.appendingPathComponent(".gemini/antigravity/brain", isDirectory: true)
-            let agDirs = children(of: agRoot)
-                .filter { properties($0)?.isDirectory == true && modified($0) >= cutoff }
-                .sorted { modified($0) > modified($1) }
-                .prefix(64)
-            for convDir in agDirs {
-                let logURL = convDir.appendingPathComponent(".system_generated/logs/transcript.jsonl", isDirectory: false)
-                guard let vals = properties(logURL), vals.isRegularFile == true else { continue }
-                let convID = convDir.lastPathComponent
+            let agLogs = children(of: agRoot).compactMap { directory -> (url: URL, id: String, modified: Date)? in
+                guard properties(directory)?.isDirectory == true else { return nil }
+                let logURL = directory.appendingPathComponent(".system_generated/logs/transcript.jsonl", isDirectory: false)
+                guard let vals = properties(logURL), vals.isRegularFile == true,
+                      let date = vals.contentModificationDate, date >= cutoff else { return nil }
+                return (logURL, directory.lastPathComponent, date)
+            }
+            for entry in agLogs.sorted(by: { $0.modified > $1.modified }).prefix(64) {
+                let logURL = entry.url
+                let convID = entry.id
                 let res = readIncrementalJSONL(
                     url: logURL,
                     loadWatermark: loadWatermark,
@@ -291,14 +293,10 @@ public enum ModelTranscriptReader {
         wm.byteOffset += UInt64(completeSlice.count)
 
         var results: [ParsedTokenObservation] = []
-        if let text = String(data: Data(completeSlice), encoding: .utf8) {
-            for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
-                autoreleasepool {
-                    let line = String(rawLine)
-                    if let obs = parseLine(line, &wm) {
-                        results.append(obs)
-                    }
-                }
+        for rawLine in completeSlice.split(separator: 0x0A) {
+            autoreleasepool {
+                guard let line = String(data: Data(rawLine), encoding: .utf8) else { return }
+                if let obs = parseLine(line, &wm) { results.append(obs) }
             }
         }
         finalizeWatermark(&wm)

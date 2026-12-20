@@ -22,8 +22,15 @@ What you expected to happen.
 - macOS version: (e.g. `macOS 15.3`)
 - Architecture: (`Apple Silicon arm64` / `Intel x86_64`)
 - AgentStats version: (`0.3.0`)
-- Build type: (`Signed Release` / `Unsigned Release` / `Built from source`)
-- Monitored agents involved: (`Claude Code`, `Codex`, `Antigravity`)
+- Build number (if known):
+- Install source: (GitHub release / Homebrew / built from source)
+- Signing type (if known): (Developer ID / Apple Development / ad-hoc)
+- Monitored agents involved and versions: (`Claude Code`, `Codex`, `Antigravity`)
+- Integration and hook readiness shown in Settings:
+- Guard mode: (Monitor / Protect)
+- Endpoint Security: (Active / Off / Access required / Unavailable)
+- Network Filter: (Active / Off / Unavailable)
+- For permission issues, describe the Security Extension, Network Extension, Network Filter and FDA states in System Settings.
 
 **Privacy check**
 - [ ] I verified any screenshots, paths, or JSON snippets shared below contain **no** API keys, tokens, or private repository info.

@@ -107,6 +107,10 @@ final class FileWatcherAndPreferencesTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let prefs1 = ActivityPreferences(defaults: defaults)
+        XCTAssertEqual(prefs1.detailedRetentionDays, 60)
+        defaults.set(90, forKey: "agentstats.detailedRetentionDays")
+        XCTAssertEqual(ActivityPreferences(defaults: defaults).detailedRetentionDays, 60)
+        prefs1.detailedRetentionDays = 30
         prefs1.recentLimit = .fifty
         prefs1.sortOrder = .failuresFirst
         prefs1.groupBy = .project
@@ -118,6 +122,7 @@ final class FileWatcherAndPreferencesTests: XCTestCase {
         prefs1.toggleField(.sessionID)
 
         let prefs2 = ActivityPreferences(defaults: defaults)
+        XCTAssertEqual(prefs2.detailedRetentionDays, 30)
         XCTAssertEqual(prefs2.recentLimit, .fifty)
         XCTAssertEqual(prefs2.sortOrder, .failuresFirst)
         XCTAssertEqual(prefs2.groupBy, .project)
@@ -461,5 +466,52 @@ final class FileWatcherAndPreferencesTests: XCTestCase {
             neDeltaDrops: 0
         )
         XCTAssertEqual(visible.seqDrops, 2)
+    }
+
+    func testEventCollectorStopDoesNotDeadlockDuringHeavySpoolIngestion() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agentstats-stop-race-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let spoolDir = tmpDir.appendingPathComponent("spool", isDirectory: true)
+        let codexDir = tmpDir.appendingPathComponent("codex", isDirectory: true)
+        try FileManager.default.createDirectory(at: spoolDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: codexDir, withIntermediateDirectories: true)
+
+        let now = Date()
+        let spoolFile = SpoolPaths.spoolFileURL(for: now, in: spoolDir)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = SpoolPaths.encodeDate
+        let lines = (0..<40).map { i -> String in
+            let env = HookEnvelope(
+                receivedAt: now.addingTimeInterval(Double(i) * 0.001),
+                agent: .claudeCode,
+                hookEvent: "PostToolUse",
+                phase: .toolComplete,
+                sessionID: "stop-race-\(i)",
+                toolCallID: "tc-\(i)",
+                toolName: "Read",
+                category: .file,
+                summary: "file-\(i).swift",
+                source: .harnessHook
+            )
+            return String(data: try! encoder.encode(env), encoding: .utf8)!
+        }.joined(separator: "\n") + "\n"
+        try Data(lines.utf8).write(to: spoolFile)
+
+        // Rapidly start, trigger toggles/writes, and stop to confirm watcherLock / queue.sync / ingestCapacity never deadlock.
+        for round in 0..<8 {
+            let store = EventStore()
+            let collector = EventCollector(
+                eventStore: store,
+                spoolDirectory: spoolDir,
+                codexSessionsRoot: codexDir,
+                codexSessionMonitoringEnabled: round % 2 == 0,
+                onBatchIngested: {}
+            )
+            collector.start()
+            collector.setDisabledAgents(round % 3 == 0 ? [.codex] : [])
+            collector.setCodexSessionMonitoringEnabled(round % 2 != 0)
+            collector.stop()
+        }
     }
 }

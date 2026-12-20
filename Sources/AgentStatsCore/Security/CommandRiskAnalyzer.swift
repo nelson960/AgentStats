@@ -155,7 +155,7 @@ public enum CommandRiskAnalyzer {
                 }
 
                 let candidates = [
-                    detectDestructiveCommand(executable: executable, tokens: tokens, rawLower: lower),
+                    detectDestructiveCommand(executable: executable, tokens: tokens, rawLower: lower, homeDirectory: homeDirectory),
                     detectPrivilegeEscalation(executable: executable, rawLower: lower),
                     detectPersistenceInstall(executable: executable, rawLower: lower, referencedPaths: segmentPaths),
                     detectSecurityTampering(executable: executable, rawLower: lower),
@@ -194,7 +194,8 @@ public enum CommandRiskAnalyzer {
     private static func detectDestructiveCommand(
         executable: String,
         tokens: [String],
-        rawLower: String
+        rawLower: String,
+        homeDirectory: URL
     ) -> CommandRiskFinding? {
         if executable == "rm" {
             let hasRecursive = tokens.contains { token in
@@ -208,7 +209,11 @@ public enum CommandRiskAnalyzer {
             if hasRecursive {
                 for token in tokens where !token.hasPrefix("-") && token != "rm" {
                     let norm = token.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-                    if criticalTargets.contains(norm) || norm.hasPrefix("/system") || norm.hasPrefix("/library") {
+                    let normalized = norm == "/" ? norm : norm.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+                    let home = homeDirectory.path.lowercased()
+                    let protectedHomePaths = [home, home + "/.ssh", home + "/.aws"]
+                    if criticalTargets.contains(normalized) || protectedHomePaths.contains(normalized) ||
+                        normalized.hasPrefix("/system/") || normalized.hasPrefix("/library/") {
                         return CommandRiskFinding(
                             riskID: "destructive-commands",
                             summary: "Recursive deletion targeting critical path '\(token)'",
@@ -244,7 +249,7 @@ public enum CommandRiskAnalyzer {
     }
 
     private static func detectPrivilegeEscalation(executable: String, rawLower: String) -> CommandRiskFinding? {
-        let sudoMatch = executable == "sudo" || executable == "doas" || executable == "visudo"
+        let sudoMatch = ["sudo", "doas", "visudo", "su"].contains(executable)
 
         if sudoMatch {
             return CommandRiskFinding(
@@ -339,13 +344,19 @@ public enum CommandRiskAnalyzer {
         if deleteBins.contains(executable) { return .delete }
 
         if executable == "sed" {
-            let mutating = tokens.contains { $0.hasPrefix("-i") || $0.hasPrefix("--in-place") }
+            let mutating = tokens.dropFirst().prefix(while: { $0.hasPrefix("-") }).contains {
+                $0.hasPrefix("--in-place") || (!$0.hasPrefix("--") && $0.dropFirst().contains("i"))
+            }
             return mutating ? .write : .read
         }
 
-        let writeBins: Set<String> = ["cp", "mv", "tee", "touch", "mkdir", "chmod", "chown", "install", "truncate"]
+        let writeBins: Set<String> = ["cp", "mv", "tee", "touch", "mkdir", "chmod", "chown", "install", "truncate", "ln", "zip", "scp", "rsync"]
         if writeBins.contains(executable) {
             return .write
+        }
+
+        if executable == "base64" {
+            return tokens.contains { $0.hasPrefix("-o") || $0.hasPrefix("--output") } ? .write : .read
         }
 
         if executable == "git", isReadOnlyGitInvocation(tokens: tokens) {
@@ -353,8 +364,7 @@ public enum CommandRiskAnalyzer {
         }
 
         let readBins: Set<String> = [
-            "cat", "head", "tail", "less", "more", "grep", "rg", "awk", "jq",
-            "base64", "openssl", "security", "tar", "zip", "scp", "rsync",
+            "cat", "head", "tail", "grep", "rg", "jq",
             "ls", "stat", "file", "wc", "pwd", "which", "du", "df",
             "readlink", "realpath", "dirname", "basename", "uname", "whoami", "id",
             "echo", "printf"
@@ -399,6 +409,7 @@ public enum CommandRiskAnalyzer {
         case "ssh", "scp", "sftp": options = [("-i", .read), ("-F", .read)]
         case "curl": options = [("-o", .write), ("--output", .write), ("-K", .read), ("--config", .read), ("--key", .read)]
         case "wget": options = [("-O", .write), ("--output-document", .write)]
+        case "base64", "openssl": options = [("-o", .write), ("--output", .write), ("-out", .write)]
         default: return nil
         }
         let token = tokens[index]

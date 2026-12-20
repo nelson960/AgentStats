@@ -9,7 +9,7 @@ struct IncidentsView: View {
 
     @State private var scope: IncidentScope = .open
     @State private var agent: AgentKind?
-    @State private var timeRange: InspectorTimeRange = .last90Days
+    @State private var timeRange: InspectorTimeRange = .last60Days
     @State private var searchText = ""
     @State private var severity: RuleSeverity?
     @State private var newestFirst = true
@@ -221,7 +221,7 @@ struct IncidentsView: View {
         scope = .open
         searchText = ""
         agent = nil
-        timeRange = .last90Days
+        timeRange = .last60Days
         severity = nil
         newestFirst = true
     }

@@ -2,6 +2,20 @@ import XCTest
 @testable import AgentStatsCore
 
 final class EventStoreTests: XCTestCase {
+    func testSessionReconciliationReturnsClosedToolCallsForPersistence() async throws {
+        let store = EventStore()
+        let start = Date()
+        await store.ingest(HookEnvelope(receivedAt: start, agent: .codex, hookEvent: "PreToolUse", phase: .toolStart,
+            sessionID: "exited", toolCallID: "call", toolName: "Bash"), now: start)
+        let update = await store.reconcileSessionStates(inactiveAgents: [.codex], liveClaudeSessionIDs: nil,
+                                                        now: start.addingTimeInterval(30))
+        XCTAssertEqual(update.closedCalls.count, 1)
+        XCTAssertEqual(update.closedCalls.first?.status, .unknown)
+        XCTAssertEqual(update.closedCalls.first?.toolCallID, "call")
+        let snapshot = await store.snapshot(now: start.addingTimeInterval(30))
+        XCTAssertTrue(snapshot.activeCalls.isEmpty)
+    }
+
     func testUnconfirmedIdleSessionsExpireWhileLiveWorkAndVerifiedSessionsRemain() async throws {
         let store = EventStore()
         let start = Date()
@@ -20,8 +34,8 @@ final class EventStoreTests: XCTestCase {
 
         let expired = start.addingTimeInterval(121)
         let changed = await store.reconcileSessionStates(inactiveAgents: [], liveClaudeSessionIDs: ["verified"], now: expired)
-        XCTAssertEqual(Set(changed.map(\.sessionID)), ["empty-1", "empty-2", "idle-ag", "closed"])
-        XCTAssertTrue(changed.allSatisfy { $0.lifecycleState == .historical })
+        XCTAssertEqual(Set(changed.sessions.map(\.sessionID)), ["empty-1", "empty-2", "idle-ag", "closed"])
+        XCTAssertTrue(changed.sessions.allSatisfy { $0.lifecycleState == .historical })
         let snapshot = await store.snapshot(now: expired)
         XCTAssertEqual(snapshot.activeSessionIDsByAgent[.codex], ["working"])
         XCTAssertEqual(snapshot.sessionsByAgent[.claudeCode]?.first { $0.sessionID == "verified" }?.lifecycleState, .idle)

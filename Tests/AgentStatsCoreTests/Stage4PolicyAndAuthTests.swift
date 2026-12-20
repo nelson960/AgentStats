@@ -189,6 +189,10 @@ final class Stage4PolicyAndAuthTests: XCTestCase {
         XCTAssertEqual(compiled.matchingComponentProtectionRule(agent: .antigravity)?.id, "agent-config-protection")
         XCTAssertNil(compiled.matchingRule(path: "/bin/sleep", agent: .codex, operation: .process))
         XCTAssertNil(compiled.matchingRule(path: protected, agent: .codex, operation: .read))
+        let configParent = fakeHome.appendingPathComponent(".claude").path
+        XCTAssertEqual(compiled.matchingRule(path: configParent, agent: .codex, operation: .delete)?.id, "agent-config-protection")
+        XCTAssertNil(compiled.matchingRule(path: configParent, agent: .codex, operation: .write))
+        XCTAssertNil(compiled.matchingRule(path: configParent + "-unrelated", agent: .codex, operation: .delete))
         XCTAssertNil(compiled.matchingRule(path: protected.replacingOccurrences(of: "AgentStats/", with: "AgentStats-other/"), agent: .codex, operation: .write))
         XCTAssertNil(compiled.matchingRule(path: fakeHome.appendingPathComponent(".ssh/id_test").path, agent: .codex, operation: .read))
         policy.isProtectionPaused = true
@@ -530,7 +534,7 @@ final class Stage4PolicyAndAuthTests: XCTestCase {
         XCTAssertEqual(denyCount, 31)
 
         // Revoke exA individually while preserving exB
-        mgr.revokeException(id: exA.exceptionID)
+        try mgr.revokeException(id: exA.exceptionID)
         let readA = HookGuardEvaluator.evaluateHook(
             agent: .claudeCode, hookEventHint: "PreToolUse",
             rawStdinData: preToolBashPayload(sessionID: "sess-conc", command: "cat \(sshKeyA)"),
@@ -545,7 +549,7 @@ final class Stage4PolicyAndAuthTests: XCTestCase {
         XCTAssertEqual(readB.responseAction, .passThrough, "Sibling session exception exB must remain valid")
 
         // Invalidate entire session: exB is cleared
-        mgr.invalidateSessionExceptions(sessionID: "sess-conc", agent: .claudeCode)
+        try mgr.invalidateSessionExceptions(sessionID: "sess-conc", agent: .claudeCode)
         let readBAfter = HookGuardEvaluator.evaluateHook(
             agent: .claudeCode, hookEventHint: "PreToolUse",
             rawStdinData: preToolBashPayload(sessionID: "sess-conc", command: "cat \(sshKeyB)"),
@@ -1014,6 +1018,12 @@ final class Stage4PolicyAndAuthTests: XCTestCase {
             XCTAssertEqual(analysis.inferredFileOperation, .read, "Expected .read for '\(readCmd)'")
         }
 
+        for unsafe in ["tar -xf archive.tar", "scp a b", "rsync a b", "awk 'BEGIN {system(\"touch x\")}'", "security delete-generic-password -s test", "openssl genpkey -out key.pem", "sh -lc 'touch /tmp/file'"] {
+            XCTAssertNotEqual(CommandRiskAnalyzer.analyze(rawCommand: unsafe, homeDirectory: fakeHome).inferredFileOperation, .read, unsafe)
+        }
+        XCTAssertTrue(CommandRiskAnalyzer.analyze(rawCommand: "su root", homeDirectory: fakeHome).riskIDs.contains("privilege-escalation"))
+        XCTAssertTrue(ProtectedPaths.matchesPattern("**/*.pem", canonicalPath: "/tmp/project/key.pem", homeDirectory: fakeHome))
+        XCTAssertTrue(ProtectedPaths.matchesPattern("**/.git/config", canonicalPath: "/tmp/a/b/.git/config", homeDirectory: fakeHome))
         let destructiveGit = CommandRiskAnalyzer.analyze(rawCommand: "git branch -D main", homeDirectory: fakeHome)
         XCTAssertEqual(destructiveGit.inferredFileOperation, .execute)
     }

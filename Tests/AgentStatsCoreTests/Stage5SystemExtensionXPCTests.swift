@@ -1,8 +1,68 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import AgentStatsCore
 
 final class Stage5SystemExtensionXPCTests: XCTestCase {
+    func testDeferredDestinationCheckWhenHostnameMayArriveAfterEndpoint() {
+        var policy = GuardPolicySnapshot.defaultPolicy()
+        policy.mode = .protect
+        policy.trustedDestinations = [TrustedDestinationRule(destination: "*.example.com", port: 443, action: .block)]
+        XCTAssertTrue(NENetworkPolicyConfiguration.needsDestinationMetadata(policy: policy, address: "203.0.113.2", hostname: nil, port: 443))
+        XCTAssertFalse(NENetworkPolicyConfiguration.needsDestinationMetadata(policy: policy, address: "203.0.113.2", hostname: nil, port: 80))
+        XCTAssertFalse(NENetworkPolicyConfiguration.needsDestinationMetadata(policy: policy, address: "203.0.113.2", hostname: "unrelated.test", port: 443))
+        policy.trustedDestinations = [TrustedDestinationRule(destination: "127.0.0.1", port: 443, action: .block)]
+        XCTAssertFalse(NENetworkPolicyConfiguration.needsDestinationMetadata(policy: policy, address: "127.0.0.2", hostname: nil, port: 443))
+        XCTAssertTrue(NENetworkPolicyConfiguration.needsDestinationMetadata(policy: policy, address: nil, hostname: nil, port: nil))
+        policy.mode = .monitor
+        XCTAssertFalse(NENetworkPolicyConfiguration.needsDestinationMetadata(policy: policy, address: nil, hostname: nil, port: nil))
+    }
+
+    func testObservationBuffersIsolateUserCursorsAndEvictions() {
+        var buffer = UserObservationBuffer<String>(capacity: 3)
+        buffer.append("A1", for: 501, sequence: 1)
+        buffer.append("B1", for: 502, sequence: 1)
+        buffer.append("B2", for: 502, sequence: 2)
+        buffer.append("B3", for: 502, sequence: 3)
+        XCTAssertEqual(buffer.observations(for: 501, since: 0), [])
+        XCTAssertEqual(buffer.recent(for: 502, limit: 2), ["B3", "B2"])
+        XCTAssertNil(buffer.droppedBefore(for: 502, since: 1))
+        buffer.append("A2", for: 501, sequence: 2)
+        buffer.append("A3", for: 501, sequence: 3)
+        XCTAssertEqual(buffer.observations(for: 501, since: 1), ["A2", "A3"])
+        XCTAssertEqual(buffer.observations(for: 502, since: 1), ["B3"])
+        XCTAssertEqual(buffer.droppedBefore(for: 502, since: 1), 3)
+        XCTAssertEqual(buffer.droppedBefore(for: 502, since: 0), 3)
+        XCTAssertNil(buffer.droppedBefore(for: 501, since: 1))
+        buffer.append("root", for: 0, sequence: 1)
+        XCTAssertTrue(buffer.observations(for: 0, since: 0).isEmpty)
+        XCTAssertEqual(buffer.droppedBefore(for: 501, since: 0), 2)
+    }
+
+    func testObservationSeedRequiresMatchingKernelOwnerAndBirth() throws {
+        let uid = getuid()
+        guard uid != 0 else { throw XCTSkip("Requires an ordinary user account") }
+        let pid = getpid()
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        XCTAssertEqual(proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size), size)
+        let verified = try XCTUnwrap(ProcessMonitor.verifiedObservationSeed(
+            pid: pid, userID: uid, startTimeSeconds: info.pbi_start_tvsec, startTimeMicroseconds: info.pbi_start_tvusec
+        ))
+        XCTAssertEqual(audit_token_to_ruid(verified.token), uid)
+        let wrongUser = uid == 501 ? UInt32(502) : UInt32(501)
+        XCTAssertNil(ProcessMonitor.verifiedObservationSeed(
+            pid: pid, userID: wrongUser, startTimeSeconds: info.pbi_start_tvsec, startTimeMicroseconds: info.pbi_start_tvusec
+        ))
+        XCTAssertNil(ProcessMonitor.verifiedObservationSeed(
+            pid: pid, userID: uid, startTimeSeconds: info.pbi_start_tvsec + 1, startTimeMicroseconds: info.pbi_start_tvusec
+        ))
+        XCTAssertNil(ProcessMonitor.verifiedObservationSeed(
+            pid: pid, userID: uid, startTimeSeconds: info.pbi_start_tvsec, startTimeMicroseconds: info.pbi_start_tvusec,
+            expectedVersion: audit_token_to_pidversion(verified.token) + 1
+        ))
+    }
+
     func testObservationCoverageRequiresLivePermissionAndRegistration() {
         let active = OSObservationCoverage(esEnabled: true, esState: .active, esConnectionHealthy: true,
                                            neEnabled: true, filterEnabled: true, neState: .active, neConnectionHealthy: true)

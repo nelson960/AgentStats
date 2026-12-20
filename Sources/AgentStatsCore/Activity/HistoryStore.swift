@@ -6,7 +6,7 @@ import SQLite3
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 /// Authoritative, user-only (`0600`) SQLite WAL + FTS5 local history store.
-/// Owns indexed activity events, linked resources, security incidents, ingestion checkpoints, and verified backups.
+/// Owns indexed activity events, linked resources, security incidents, ingestion checkpoints, and bounded local retention.
 public final class HistoryStore: @unchecked Sendable {
     public let databaseURL: URL
     public let backupDirectoryURL: URL
@@ -14,10 +14,8 @@ public final class HistoryStore: @unchecked Sendable {
     private var db: OpaquePointer?
     private var clearedThroughMs: Int64?
     private static let retainedWALBytes = 8 * 1024 * 1024
-    public static let defaultDetailedRetentionDays = 30
-    public static let defaultIncidentRetentionDays = 90
+    public static let defaultDetailedRetentionDays = 60
     public static let defaultMaxDatabaseBytes: UInt64 = 512 * 1024 * 1024
-    public static let defaultMaxBackupCount = 2
     public static let currentSchemaVersion: Int32 = 3
 
     private let jsonEncoder = JSONEncoder()
@@ -71,6 +69,13 @@ public final class HistoryStore: @unchecked Sendable {
             throw NSError(domain: "AgentStats.HistoryStore", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
         }
         self.db = handle
+        var opened = false
+        defer {
+            if !opened {
+                sqlite3_close_v2(handle)
+                self.db = nil
+            }
+        }
         enforcePermissionsLocked()
 
         try executeSQLLocked("""
@@ -87,8 +92,6 @@ public final class HistoryStore: @unchecked Sendable {
             try executeSQLLocked("PRAGMA auto_vacuum = INCREMENTAL;")
         } else if currentVersion < Self.currentSchemaVersion {
             try createMigrationBackupLocked(source: handle, databaseURL: physicalDatabase)
-        } else {
-            cleanupExpiredMigrationBackup(near: physicalDatabase)
         }
 
         try executeSQLLocked("""
@@ -325,6 +328,13 @@ public final class HistoryStore: @unchecked Sendable {
             clearedThroughMs = sqlite3_column_int64(cutoff, 0)
         }
         enforcePermissionsLocked()
+        // Retain the safety copy across interrupted migrations, then remove it only after verification.
+        let migrationBackup = backupURL(near: physicalDatabase)
+        if FileManager.default.fileExists(atPath: migrationBackup.path) {
+            try verifyPrimaryLocked(db: handle)
+            try removeOwnedRegularFile(migrationBackup)
+        }
+        opened = true
     }
 
     private func hasTableLocked(_ name: String, db: OpaquePointer) throws -> Bool {
@@ -359,7 +369,7 @@ public final class HistoryStore: @unchecked Sendable {
         guard !FileManager.default.fileExists(atPath: bakURL.path) else {
             return
         }
-        try backupSQLiteFileLocked(source: source, destinationURL: bakURL, verifyIntegrity: false)
+        try backupSQLiteFileLocked(source: source, destinationURL: bakURL, verifyIntegrity: true)
     }
 
     private func backupSQLiteFileLocked(source: OpaquePointer, destinationURL: URL, verifyIntegrity: Bool) throws {
@@ -420,93 +430,50 @@ public final class HistoryStore: @unchecked Sendable {
         }
     }
 
-    @discardableResult
-    public func createVerifiedBackup(
-        in directory: URL? = nil,
-        maxBackups: Int = defaultMaxBackupCount,
-        retentionDays: Int = defaultDetailedRetentionDays
-    ) throws -> URL {
-        let dir = directory ?? backupDirectoryURL
-        return try lock.withLock {
+    /// Remove only files produced by the former recurring history-backup job.
+    /// Verify the live primary database before retiring the copies.
+    public func removeLegacyHistoryBackups() throws {
+        try lock.withLock {
             guard let db else { throw databaseUnavailable }
-            let formatter = DateFormatter()
-            formatter.calendar = Calendar(identifier: .gregorian)
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.timeZone = TimeZone(secondsFromGMT: 0)
-            formatter.dateFormat = "yyyyMMdd-HHmmss"
-            let now = Date()
-            let dest = dir.appendingPathComponent("history-\(formatter.string(from: now)).sqlite", isDirectory: false)
-            try backupSQLiteFileLocked(source: db, destinationURL: dest, verifyIntegrity: true)
-            let nowMs = Self.toMs(now)
-            let metaStmt = try prepareLocked("INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('last_backup_ms', ?);", db: db)
-            defer { sqlite3_finalize(metaStmt) }
-            bindText(metaStmt, index: 1, value: "\(nowMs)")
-            try? stepDoneLocked(metaStmt, db: db)
-            Self.pruneBackups(in: dir, maxBackups: maxBackups, retentionDays: retentionDays)
-            return dest
+            var info = stat()
+            if lstat(backupDirectoryURL.path, &info) != 0 {
+                if errno == ENOENT { return }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid() else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+            let files = try FileManager.default.contentsOfDirectory(at: backupDirectoryURL, includingPropertiesForKeys: nil)
+            let generated = files.filter {
+                $0.lastPathComponent.range(of: #"^history-[0-9]{8}-[0-9]{6}\.sqlite(?:\.tmp)?(?:-wal|-shm)?$"#, options: .regularExpression) != nil
+            }
+            if !generated.isEmpty {
+                try verifyPrimaryLocked(db: db)
+                for file in generated { try removeOwnedRegularFile(file) }
+            }
+            if try FileManager.default.contentsOfDirectory(atPath: backupDirectoryURL.path).isEmpty {
+                try FileManager.default.removeItem(at: backupDirectoryURL)
+            }
+            try executeSQLLocked("DELETE FROM schema_meta WHERE key = 'last_backup_ms';")
         }
     }
 
-    public func lastBackupTimestamp(in directory: URL? = nil) -> Date? {
-        let dir = directory ?? backupDirectoryURL
-        if let dbDate = lock.withLock({ () -> Date? in
-            guard let db else { return nil }
-            guard let stmt = try? prepareLocked("SELECT value FROM schema_meta WHERE key = 'last_backup_ms' LIMIT 1;", db: db) else { return nil }
-            defer { sqlite3_finalize(stmt) }
-            guard sqlite3_step(stmt) == SQLITE_ROW, let txt = sqlite3_column_text(stmt, 0), let ms = Int64(String(cString: txt)) else {
-                return nil
-            }
-            return Date(timeIntervalSince1970: Double(ms) / 1000.0)
-        }) {
-            return dbDate
+    private func removeOwnedRegularFile(_ file: URL) throws {
+        var info = stat()
+        guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == geteuid(), info.st_nlink == 1 else {
+            throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: file.path])
         }
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else { return nil }
-        return files.filter { $0.pathExtension == "sqlite" }
-            .compactMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
-            .max()
+        try FileManager.default.removeItem(at: file)
     }
 
-    public static func pruneBackups(
-        in directory: URL,
-        maxBackups: Int = defaultMaxBackupCount,
-        retentionDays: Int = defaultDetailedRetentionDays
-    ) {
-        let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
-
-        let cutoff = Date().addingTimeInterval(-Double(max(1, retentionDays)) * 86_400)
-        var surviving: [(url: URL, modified: Date)] = []
-        for url in files {
-            if url.lastPathComponent.contains(".tmp") {
-                try? fm.removeItem(at: url)
-                continue
-            }
-            guard url.pathExtension == "sqlite" else { continue }
-            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            if modified < cutoff {
-                try? fm.removeItem(at: url)
-            } else {
-                surviving.append((url, modified))
-            }
+    private func verifyPrimaryLocked(db: OpaquePointer) throws {
+        let stmt = try prepareLocked("PRAGMA quick_check;", db: db)
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW, sqlite3_column_text(stmt, 0).map({ String(cString: $0) }) == "ok" else {
+            throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: "History database integrity check failed."])
         }
-        let sorted = surviving.sorted { lhs, rhs in
-            if lhs.modified != rhs.modified { return lhs.modified > rhs.modified }
-            return lhs.url.lastPathComponent > rhs.url.lastPathComponent
-        }
-        let limit = max(0, maxBackups)
-        if sorted.count > limit {
-            for obsolete in sorted.dropFirst(limit) {
-                try? fm.removeItem(at: obsolete.url)
-            }
-        }
+        try executeSQLLocked("INSERT INTO events_fts(events_fts, rank) VALUES('integrity-check', 1);")
     }
 
     public func verifyIntegrity() throws -> Bool {
@@ -526,16 +493,6 @@ public final class HistoryStore: @unchecked Sendable {
                 try rebuildSearchLocked()
             }
         }
-    }
-
-    private func cleanupExpiredMigrationBackup(near databaseURL: URL) {
-        let bakURL = backupURL(near: databaseURL)
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: bakURL.path),
-              let modified = attrs[.modificationDate] as? Date,
-              Date().timeIntervalSince(modified) >= 7 * 86_400 else {
-            return
-        }
-        try? FileManager.default.removeItem(at: bakURL)
     }
 
     private func hasColumnLocked(_ name: String, in table: String, db: OpaquePointer) throws -> Bool {
@@ -710,18 +667,18 @@ public final class HistoryStore: @unchecked Sendable {
                             "UPDATE OR IGNORE \(table) SET session_id = ? WHERE agent = 'codex' AND session_id = ?;",
                             db: db
                         )
+                        defer { sqlite3_finalize(upd) }
                         bindAll(upd, values: [.text(canonical), .text(legacy)])
                         try stepDoneLocked(upd, db: db)
-                        sqlite3_finalize(upd)
 
                         if table == "events" || table == "user_turns" || table == "model_invocations" {
                             let del = try prepareLocked(
                                 "DELETE FROM \(table) WHERE agent = 'codex' AND session_id = ?;",
                                 db: db
                             )
+                            defer { sqlite3_finalize(del) }
                             bindAll(del, values: [.text(legacy)])
                             try stepDoneLocked(del, db: db)
-                            sqlite3_finalize(del)
                         }
                     }
 
@@ -729,17 +686,17 @@ public final class HistoryStore: @unchecked Sendable {
                         "UPDATE sessions SET root_session_id = ? WHERE agent = 'codex' AND root_session_id = ?;",
                         db: db
                     )
+                    defer { sqlite3_finalize(fixRoot) }
                     bindAll(fixRoot, values: [.text(canonical), .text(legacy)])
                     try stepDoneLocked(fixRoot, db: db)
-                    sqlite3_finalize(fixRoot)
 
                     let fixParent = try prepareLocked(
                         "UPDATE sessions SET parent_session_id = ? WHERE agent = 'codex' AND parent_session_id = ?;",
                         db: db
                     )
+                    defer { sqlite3_finalize(fixParent) }
                     bindAll(fixParent, values: [.text(canonical), .text(legacy)])
                     try stepDoneLocked(fixParent, db: db)
-                    sqlite3_finalize(fixParent)
 
                     let checkCanon = try prepareLocked(
                         "SELECT started_ms, ended_ms, last_activity_ms, workspace_path, descendant_tokens_json FROM sessions WHERE agent = 'codex' AND session_id = ?;",
@@ -762,9 +719,9 @@ public final class HistoryStore: @unchecked Sendable {
                             "UPDATE sessions SET session_id = ?, root_session_id = CASE WHEN root_session_id = ? THEN ? ELSE root_session_id END WHERE agent = 'codex' AND session_id = ?;",
                             db: db
                         )
+                        defer { sqlite3_finalize(rename) }
                         bindAll(rename, values: [.text(canonical), .text(legacy), .text(canonical), .text(legacy)])
                         try stepDoneLocked(rename, db: db)
-                        sqlite3_finalize(rename)
                     } else {
                         let readLeg = try prepareLocked(
                             "SELECT started_ms, ended_ms, last_activity_ms, workspace_path FROM sessions WHERE agent = 'codex' AND session_id = ?;",
@@ -786,6 +743,7 @@ public final class HistoryStore: @unchecked Sendable {
                                     workspace_path = COALESCE(workspace_path, ?)
                                 WHERE agent = 'codex' AND session_id = ?;
                                 """, db: db)
+                            defer { sqlite3_finalize(merge) }
                             bindAll(merge, values: [
                                 .int64(min(canonStarted, legStarted)),
                                 .int64(canonEnded ?? legEnded),
@@ -794,15 +752,14 @@ public final class HistoryStore: @unchecked Sendable {
                                 .text(canonical)
                             ])
                             try stepDoneLocked(merge, db: db)
-                            sqlite3_finalize(merge)
 
                             let delSession = try prepareLocked(
                                 "DELETE FROM sessions WHERE agent = 'codex' AND session_id = ?;",
                                 db: db
                             )
+                            defer { sqlite3_finalize(delSession) }
                             bindAll(delSession, values: [.text(legacy)])
                             try stepDoneLocked(delSession, db: db)
-                            sqlite3_finalize(delSession)
                         } else {
                             sqlite3_finalize(readLeg)
                         }
@@ -850,9 +807,9 @@ public final class HistoryStore: @unchecked Sendable {
                             tree_total_tokens_json = COALESCE(?, tree_total_tokens_json)
                         WHERE agent = 'codex' AND session_id = ?;
                         """, db: db)
+                    defer { sqlite3_finalize(updateTotals) }
                     bindAll(updateTotals, values: [.int64(eventCount), .text(directJSON), .text(treeJSON), .text(canonical)])
                     try stepDoneLocked(updateTotals, db: db)
-                    sqlite3_finalize(updateTotals)
                 }
             }
             try executeSQLLocked("INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('codex_rollout_sid_v1', '1');")
@@ -909,9 +866,10 @@ public final class HistoryStore: @unchecked Sendable {
         _ incidents: [SecurityIncident],
         source: EventSource,
         historyItems: [ActivityHistoryItem] = [],
-        observationCursors: [OSObservationStream: OSObservationCursor] = [:]
+        observationCursors: [OSObservationStream: OSObservationCursor] = [:],
+        corroboratedToolCallKeys: [String] = []
     ) throws -> Bool {
-        guard !incidents.isEmpty || !historyItems.isEmpty || !observationCursors.isEmpty else { return false }
+        guard !incidents.isEmpty || !historyItems.isEmpty || !observationCursors.isEmpty || !corroboratedToolCallKeys.isEmpty else { return false }
         return try lock.withLock {
             guard let db else { throw databaseUnavailable }
             var changed = false
@@ -946,6 +904,10 @@ public final class HistoryStore: @unchecked Sendable {
                         )
                         try upsertSingleLocked(anchor, db: db)
                     }
+                }
+                if !corroboratedToolCallKeys.isEmpty {
+                    try markCorroboratedLocked(idempotencyKeys: corroboratedToolCallKeys, db: db)
+                    changed = true
                 }
                 for (stream, cursor) in observationCursors {
                     if let previous = try loadObservationCursorLocked(for: stream, db: db),
@@ -1524,20 +1486,24 @@ public final class HistoryStore: @unchecked Sendable {
         guard !idempotencyKeys.isEmpty else { return }
         try lock.withLock {
             guard let db else { throw databaseUnavailable }
-            let update = try prepareLocked("""
-                UPDATE events
-                SET verification_state = 'corroborated',
-                    supporting_count = COALESCE(supporting_count, 0) + 1
-                WHERE idempotency_key = ?;
-                """, db: db)
-            defer { sqlite3_finalize(update) }
             try transactionLocked(db: db) {
-                for key in idempotencyKeys {
-                    bindText(update, index: 1, value: key)
-                    try stepDoneLocked(update, db: db)
-                    sqlite3_reset(update)
-                }
+                try markCorroboratedLocked(idempotencyKeys: idempotencyKeys, db: db)
             }
+        }
+    }
+
+    private func markCorroboratedLocked(idempotencyKeys: [String], db: OpaquePointer) throws {
+        let update = try prepareLocked("""
+            UPDATE events
+            SET verification_state = 'corroborated',
+                supporting_count = COALESCE(supporting_count, 0) + 1
+            WHERE idempotency_key = ?;
+            """, db: db)
+        defer { sqlite3_finalize(update) }
+        for key in Set(idempotencyKeys) {
+            bindText(update, index: 1, value: key)
+            try stepDoneLocked(update, db: db)
+            sqlite3_reset(update)
         }
     }
 
@@ -2372,7 +2338,8 @@ public final class HistoryStore: @unchecked Sendable {
                         lastCodexTotals: watermark.lastCodexTotals,
                         activeTurnID: watermark.activeTurnID,
                         activeTurnStartedAt: watermark.activeTurnStartedAt,
-                        forkBaselineHandled: watermark.forkBaselineHandled
+                        forkBaselineHandled: watermark.forkBaselineHandled,
+                        codexContext: watermark.codexContext
                     )
                     let json = String(decoding: try jsonEncoder.encode(normalized), as: UTF8.self)
                     bindText(stmt, index: 1, value: canonical)
@@ -3061,19 +3028,16 @@ public final class HistoryStore: @unchecked Sendable {
 
     // MARK: - Retention & Consistent Clear
 
+    @discardableResult
     public func prune(
         retentionDays: Int = defaultDetailedRetentionDays,
-        incidentRetentionDays: Int = defaultIncidentRetentionDays,
         maxDatabaseBytes: UInt64 = defaultMaxDatabaseBytes
-    ) {
+    ) throws -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let db else { return }
+        guard let db else { throw databaseUnavailable }
 
-        let detailedDays = max(1, retentionDays)
-        let longDays = max(90, max(incidentRetentionDays, detailedDays))
-        let cutoffDetailedMs = Self.toMs(Date().addingTimeInterval(-Double(detailedDays) * 86_400))
-        let cutoffLongMs = Self.toMs(Date().addingTimeInterval(-Double(longDays) * 86_400))
+        let cutoffMs = Self.toMs(Date().addingTimeInterval(-Double(max(1, retentionDays)) * 86_400))
         var deletedAny = false
 
         func pruneChunks(_ sql: String, cutoff: Int64) throws {
@@ -3106,53 +3070,65 @@ public final class HistoryStore: @unchecked Sendable {
             return (UInt64(total), UInt64(free), UInt64(size))
         }
 
-        do {
-            try pruneChunks("DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE timestamp_ms < ? ORDER BY timestamp_ms ASC LIMIT 1000);", cutoff: cutoffDetailedMs)
-            try pruneChunks("DELETE FROM security_incidents WHERE rowid IN (SELECT rowid FROM security_incidents WHERE last_seen_ms < ? ORDER BY last_seen_ms ASC LIMIT 1000);", cutoff: cutoffLongMs)
-            try pruneChunks("DELETE FROM sessions WHERE rowid IN (SELECT rowid FROM sessions WHERE last_activity_ms < ? ORDER BY last_activity_ms ASC LIMIT 1000);", cutoff: cutoffLongMs)
-            try pruneChunks("DELETE FROM user_turns WHERE rowid IN (SELECT rowid FROM user_turns WHERE started_ms < ? ORDER BY started_ms ASC LIMIT 1000);", cutoff: cutoffLongMs)
-            try pruneChunks("DELETE FROM model_invocations WHERE rowid IN (SELECT rowid FROM model_invocations WHERE started_ms < ? ORDER BY started_ms ASC LIMIT 1000);", cutoff: cutoffLongMs)
+        // A single retention window governs all detail and incident tables.
+        let retainedTables = [
+            ("events", "timestamp_ms"), ("security_incidents", "last_seen_ms"),
+            ("sessions", "last_activity_ms"), ("user_turns", "started_ms"),
+            ("model_invocations", "started_ms"), ("checkpoints", "created_ms"),
+            ("ingestion_checkpoints", "updated_ms"), ("token_watermarks", "updated_ms")
+        ]
+        for (table, column) in retainedTables {
+            try pruneChunks("DELETE FROM \(table) WHERE rowid IN (SELECT rowid FROM \(table) WHERE \(column) < ? ORDER BY \(column) ASC LIMIT 1000);", cutoff: cutoffMs)
+        }
 
-            // Reusable pages and duplicate WAL frames do not represent retained history.
-            var usage = try pageUsage()
-            let maxPages = maxDatabaseBytes / usage.size
-            if usage.total - usage.free > maxPages {
-                // FTS5 deletions may leave mergeable segments even after their content is gone.
-                try executeSQLLocked("INSERT INTO events_fts(events_fts) VALUES('optimize');")
-                usage = try pageUsage()
-            }
-            var iterations = 0
-            while usage.total - usage.free > maxPages && iterations < 64 {
-                iterations += 1
+        var usage = try pageUsage()
+        let maxPages = max(1, maxDatabaseBytes / usage.size)
+        if usage.total - usage.free > maxPages {
+            // Merge stale FTS pages once before sacrificing any still-retained activity.
+            try executeSQLLocked("INSERT INTO events_fts(events_fts) VALUES('optimize');")
+            usage = try pageUsage()
+        }
+        // Keep maintenance bounded. If events alone cannot satisfy the size target, remove the
+        // oldest cached detail in other tables as well, beginning with completed model/turn records.
+        let sizePruneTables = [retainedTables[0], retainedTables[4], retainedTables[3],
+                               retainedTables[5], retainedTables[2], retainedTables[1]]
+        var remainingBatches = 8
+        for (table, column) in sizePruneTables {
+            while usage.total - usage.free > maxPages && remainingBatches > 0 {
+                remainingBatches -= 1
                 var removed = 0
                 try transactionLocked(db: db) {
-                    try executeSQLLocked("DELETE FROM events WHERE rowid IN (SELECT rowid FROM events ORDER BY timestamp_ms ASC LIMIT 1000);")
+                    try executeSQLLocked("DELETE FROM \(table) WHERE rowid IN (SELECT rowid FROM \(table) ORDER BY \(column) ASC LIMIT 1000);")
                     removed = Int(sqlite3_changes(db))
                 }
                 if removed > 0 { deletedAny = true }
+                let previousLive = usage.total - usage.free
                 usage = try pageUsage()
-                if removed > 0 && usage.total - usage.free > maxPages {
-                    try executeSQLLocked("INSERT INTO events_fts(events_fts) VALUES('optimize');")
-                    usage = try pageUsage()
-                }
                 if removed < 1000 { break }
+                // FTS may need another merge before free space becomes visible. Defer to next sweep.
+                if table == "events" && usage.total - usage.free >= previousLive {
+                    remainingBatches = 0
+                    break
+                }
             }
-
-            let excessPages = usage.total > maxPages ? usage.total - maxPages : 0
-            let reclaimPages = min(usage.free, max(excessPages, deletedAny ? 64 : 0))
-            if reclaimPages > 0 {
-                try executeSQLLocked("PRAGMA incremental_vacuum(\(reclaimPages));")
-            }
-            if deletedAny { try executeSQLLocked("PRAGMA optimize;") }
-            let walSize = (try? FileManager.default.attributesOfItem(atPath: databaseURL.path + "-wal")[.size] as? NSNumber)?.uint64Value ?? 0
-            if deletedAny || reclaimPages > 0 || walSize > UInt64(Self.retainedWALBytes) {
-                try executeSQLLocked("PRAGMA wal_checkpoint(TRUNCATE);")
-            }
-        } catch {
-            Logger(subsystem: "com.agentstats", category: "HistoryStore").error("History pruning failed: \(error.localizedDescription, privacy: .private)")
         }
-        cleanupExpiredMigrationBackup(near: databaseURL)
-        Self.pruneBackups(in: backupDirectoryURL, maxBackups: Self.defaultMaxBackupCount, retentionDays: detailedDays)
+
+        // Keep modest reusable space, reclaim excess pages in batches rather than rewriting
+        // the whole database on every retention pass.
+        let live = usage.total - usage.free
+        let headroom = min(4096, max(256, live / 10))
+        let targetPages = min(maxPages, live + headroom)
+        let excessPages = usage.total > targetPages ? usage.total - targetPages : 0
+        let reclaimPages = min(usage.free, excessPages, 16_384)
+        if reclaimPages > 0 {
+            try executeSQLLocked("PRAGMA incremental_vacuum(\(reclaimPages));")
+        }
+        if deletedAny { try executeSQLLocked("PRAGMA optimize;") }
+        let walSize = (try? FileManager.default.attributesOfItem(atPath: databaseURL.path + "-wal")[.size] as? NSNumber)?.uint64Value ?? 0
+        if deletedAny || reclaimPages > 0 || walSize > UInt64(Self.retainedWALBytes) {
+            try executeSQLLocked("PRAGMA wal_checkpoint(TRUNCATE);")
+        }
+        return deletedAny
     }
 
     public func clearAllHistory(spoolDirectory: URL, journalDirectory: URL, through date: Date = Date()) throws {
@@ -3187,13 +3163,9 @@ public final class HistoryStore: @unchecked Sendable {
                     }
                 }
             }
-            if FileManager.default.fileExists(atPath: backupDirectoryURL.path) {
-                let backups = (try? FileManager.default.contentsOfDirectory(at: backupDirectoryURL, includingPropertiesForKeys: nil)) ?? []
-                for file in backups where file.lastPathComponent.contains(".sqlite") || file.lastPathComponent.contains(".tmp") {
-                    try? FileManager.default.removeItem(at: file)
-                }
-            }
+
         }
+        try removeLegacyHistoryBackups()
     }
 
     // MARK: - Helpers

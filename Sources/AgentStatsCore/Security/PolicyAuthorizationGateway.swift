@@ -393,12 +393,12 @@ public final class PolicyManager: @unchecked Sendable {
         }
     }
 
-    public func revokeException(id: String) {
-        exceptionStore.revoke(id: id)
+    public func revokeException(id: String) throws {
+        try exceptionStore.revoke(id: id)
     }
 
-    public func invalidateSessionExceptions(sessionID: String, agent: AgentKind? = nil) {
-        exceptionStore.invalidateSession(sessionID: sessionID, agent: agent)
+    public func invalidateSessionExceptions(sessionID: String, agent: AgentKind? = nil) throws {
+        try exceptionStore.invalidateSession(sessionID: sessionID, agent: agent)
     }
 
     private func requireAuth(_ mutation: SensitivePolicyMutation, reason: String) async throws {

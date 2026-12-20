@@ -212,7 +212,9 @@ public final class OSObservationCorrelator: @unchecked Sendable {
                 }
 
                 let workingDir = meta?.workingDirectory
-                let cmdLine = meta?.commandLine
+                let cmdLine = meta?.commandLine.map {
+                    SecretRedactor.redact(SecretRedactor.sanitizeSensitiveCommand($0), maxLength: 280)
+                }
                 let timestamp = Date(timeIntervalSince1970: Double(startedAtMs) / 1000.0)
                 let completedAt = Date(timeIntervalSince1970: Double(obs.timestampMs) / 1000.0)
 
@@ -653,12 +655,17 @@ public final class OSObservationCorrelator: @unchecked Sendable {
                 if destClass == .publicInternet {
                     let minuteBucket = flow.timestampMs / 60_000
                     let hostOrAddr = flow.remoteHostname ?? address
-                    let dedupKey = "\(agent.rawValue)|\(flow.sourcePID)|\(flow.sourcePIDVersion)|\(hostOrAddr):\(port)|\(minuteBucket)"
+                    let dedupKey = "\(agent.rawValue)|\(flow.sourcePID)|\(flow.sourcePIDVersion)|\(flow.socketProtocol)|\(flow.direction)|\(hostOrAddr):\(port)|\(minuteBucket)"
                     let isNewFlowBucket: Bool = lock.withLock {
                         if recentFlowBuckets[dedupKey] != nil { return false }
                         if recentFlowBuckets.count >= Self.maxBucketCache {
                             let cutoff = flow.timestampMs - 120_000
                             recentFlowBuckets = recentFlowBuckets.filter { $0.value >= cutoff }
+                            if recentFlowBuckets.count >= Self.maxBucketCache {
+                                for (key, _) in recentFlowBuckets.sorted(by: { $0.value < $1.value }).prefix(512) {
+                                    recentFlowBuckets.removeValue(forKey: key)
+                                }
+                            }
                         }
                         recentFlowBuckets[dedupKey] = flow.timestampMs
                         return true

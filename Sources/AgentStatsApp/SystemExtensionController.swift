@@ -148,11 +148,11 @@ public final class SystemExtensionController: NSObject, ObservableObject, Protec
     private func registrationStatus(_ phase: SystemExtensionActivationPhase, checked: Bool) -> OSObservationStatus? {
         guard checked else { return .checking }
         switch phase {
-        case .notInstalled, .disabledInSystemSettings, .uninstalling: return .off
+        case .notInstalled, .disabledInSystemSettings: return .off
+        case .uninstalling, .rebootRequired: return .restartRequired
         case .activating: return .checking
         case .awaitingApproval: return .awaitingApproval
         case .enabled: return nil
-        case .rebootRequired: return .restartRequired
         case .failed: return .unavailable
         }
     }
@@ -223,7 +223,7 @@ public final class SystemExtensionController: NSObject, ObservableObject, Protec
                 }
                 return
             }
-            let config = NEFilterProviderConfiguration()
+            let config = manager.providerConfiguration ?? NEFilterProviderConfiguration()
             config.filterSockets = true
             config.filterPackets = false
             config.filterDataProviderBundleIdentifier = SystemExtensionConstants.neBundleID
@@ -355,7 +355,7 @@ public final class SystemExtensionController: NSObject, ObservableObject, Protec
                 self.esStatusRequest = nil
                 guard self.esActivationPhase == .enabled else { return }
                 if let data, error == nil,
-                   let decoded = try? self.decoder.decode(ESExtensionStatusSnapshot.self, from: data) {
+                   let decoded = try? JSONDecoder().decode(ESExtensionStatusSnapshot.self, from: data) {
                     if self.lastESExtensionPID != decoded.extensionPID || self.lastESInstanceID != decoded.instanceID {
                         self.lastESSeq = decoded.instanceID != nil && self.persistedESCursor?.instanceID == decoded.instanceID ? self.persistedESCursor?.sequence ?? 0 : 0
                     }
@@ -402,7 +402,7 @@ public final class SystemExtensionController: NSObject, ObservableObject, Protec
                 self.neStatusRequest = nil
                 guard self.neActivationPhase == .enabled, self.neManagerEnabled else { return }
                 if let data, error == nil,
-                   let decoded = try? self.decoder.decode(NEExtensionStatusSnapshot.self, from: data) {
+                   let decoded = try? JSONDecoder().decode(NEExtensionStatusSnapshot.self, from: data) {
                     if self.lastNEExtensionPID != decoded.extensionPID || self.lastNEInstanceID != decoded.instanceID {
                         self.lastNESeq = decoded.instanceID != nil && self.persistedNECursor?.instanceID == decoded.instanceID ? self.persistedNECursor?.sequence ?? 0 : 0
                     }
@@ -451,10 +451,10 @@ public final class SystemExtensionController: NSObject, ObservableObject, Protec
         if shouldPollNE { isFetchingNEDelta = true }
 
         async let esTask: ESObservationBatch? = shouldPollES
-            ? Self.fetchESBatchXPC(sinceSeq: esSeq, seedsData: esSeedsData, decoder: decoder)
+            ? Self.fetchESBatchXPC(sinceSeq: esSeq, seedsData: esSeedsData)
             : nil
         async let neTask: NEFlowBatch? = shouldPollNE
-            ? Self.fetchNEBatchXPC(sinceSeq: neSeq, seedsData: neSeedsData, decoder: decoder)
+            ? Self.fetchNEBatchXPC(sinceSeq: neSeq, seedsData: neSeedsData)
             : nil
 
         var (esBatch, neBatch) = await (esTask, neTask)
@@ -640,7 +640,18 @@ public final class SystemExtensionController: NSObject, ObservableObject, Protec
             policy.updatedAt = Date()
             saved = policy
         }
-        try await publishNetworkPolicy(saved, in: manager)
+        do {
+            try await publishNetworkPolicy(saved, in: manager)
+        } catch {
+            if case .unavailable = endpoint {
+                throw error
+            }
+            throw NSError(
+                domain: "com.agentstats.policy",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Endpoint Security saved policy v\(saved.policyVersion), but updating the Network Filter failed: \(error.localizedDescription)"]
+            )
+        }
         return saved
     }
 
@@ -681,8 +692,7 @@ public final class SystemExtensionController: NSObject, ObservableObject, Protec
 
     private nonisolated static func fetchESBatchXPC(
         sinceSeq: UInt64,
-        seedsData: Data?,
-        decoder: JSONDecoder
+        seedsData: Data?
     ) async -> ESObservationBatch? {
         await withCheckedContinuation { continuation in
             let connection = NSXPCConnection(machServiceName: SystemExtensionConstants.esMachServiceName, options: .privileged)
@@ -712,7 +722,7 @@ public final class SystemExtensionController: NSObject, ObservableObject, Protec
             }
 
             proxy.fetchObservations(sinceSeq: sinceSeq, seedsData: seedsData) { data, error in
-                guard error == nil, let data, let decoded = try? decoder.decode(ESObservationBatch.self, from: data) else {
+                guard error == nil, let data, let decoded = try? JSONDecoder().decode(ESObservationBatch.self, from: data) else {
                     finish(nil)
                     return
                 }
@@ -723,8 +733,7 @@ public final class SystemExtensionController: NSObject, ObservableObject, Protec
 
     private nonisolated static func fetchNEBatchXPC(
         sinceSeq: UInt64,
-        seedsData: Data?,
-        decoder: JSONDecoder
+        seedsData: Data?
     ) async -> NEFlowBatch? {
         await withCheckedContinuation { continuation in
             let connection = NSXPCConnection(machServiceName: SystemExtensionConstants.neMachServiceName, options: .privileged)
@@ -754,7 +763,7 @@ public final class SystemExtensionController: NSObject, ObservableObject, Protec
             }
 
             proxy.fetchFlows(sinceSeq: sinceSeq, seedsData: seedsData) { data, error in
-                guard error == nil, let data, let decoded = try? decoder.decode(NEFlowBatch.self, from: data) else {
+                guard error == nil, let data, let decoded = try? JSONDecoder().decode(NEFlowBatch.self, from: data) else {
                     finish(nil)
                     return
                 }

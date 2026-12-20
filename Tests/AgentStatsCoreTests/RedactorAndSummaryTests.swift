@@ -176,4 +176,34 @@ final class RedactorAndSummaryTests: XCTestCase {
         XCTAssertEqual(sshCmd.reportedHostname, "prod.example.internal")
         XCTAssertEqual(sshCmd.formattedCommand?.executable, "ssh")
     }
+
+    func testSanitizeSensitiveCommandStripsClipboardAndKeystrokePayloads() {
+        let cases = [
+            ("osascript -e 'tell application \"System Events\" to keystroke \"my-private-pass\"'", "my-private-pass"),
+            ("osascript -e 'set the clipboard to \"clipboard-secret-value\"'", "clipboard-secret-value"),
+            ("printf 'copied-secret-token' | pbcopy", "copied-secret-token"),
+            ("echo 'copied-wl-secret' | wl-copy", "copied-wl-secret"),
+            ("cliclick --type-text \"typed-secret\"", "typed-secret")
+        ]
+        for (raw, secret) in cases {
+            let cleaned = SecretRedactor.redact(SecretRedactor.sanitizeSensitiveCommand(raw), maxLength: 280)
+            XCTAssertFalse(cleaned.contains(secret), "Sanitized command leaked secret: \(cleaned)")
+        }
+    }
+
+    func testInactiveAppHookDoesNotSpoolOrBlock() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("agentstats-inactive-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let payload = Data(#"{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"echo hi"}}"#.utf8)
+        let outcome = HookGuardEvaluator.evaluateHook(
+            agent: .claudeCode,
+            hookEventHint: "PreToolUse",
+            rawStdinData: payload,
+            guardRootDirectory: tmpRoot,
+            requireLiveApp: true
+        )
+        XCTAssertEqual(outcome.responseAction, .passThrough)
+        XCTAssertFalse(outcome.shouldAppendToSpool)
+    }
 }

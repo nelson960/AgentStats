@@ -12,7 +12,13 @@ public final class AgentStatsModel: ObservableObject {
     @Published public private(set) var healthSummaries: [AgentHealthSummary] = []
     @Published public private(set) var processSnapshots: [AgentKind: AgentProcessSnapshot] = [:]
     @Published public private(set) var integrations: [DiscoveredIntegration] = []
-    @Published public private(set) var guardPolicy: GuardPolicySnapshot
+    @Published public private(set) var guardPolicy: GuardPolicySnapshot {
+        didSet {
+            if oldValue.isMonitoringPaused != guardPolicy.isMonitoringPaused {
+                collector.setMonitoringPaused(guardPolicy.isMonitoringPaused)
+            }
+        }
+    }
     @Published public private(set) var securityIncidents: [SecurityIncident] = []
     @Published public private(set) var unresolvedAlertCount: Int = 0
     @Published public private(set) var latestUnresolvedIncident: SecurityIncident?
@@ -47,7 +53,6 @@ public final class AgentStatsModel: ObservableObject {
     @Published public var expandedInspectorAgent: AgentKind?
     @Published public var searchText: String = ""
     @Published public var lastErrorMessage: String?
-    @Published public private(set) var backupErrorMessage: String?
     @Published private(set) var hookErrorMessage: String?
     @Published public var nowTick: Date = Date()
     public let menuBarIndicator = MenuBarIndicatorModel()
@@ -82,6 +87,7 @@ public final class AgentStatsModel: ObservableObject {
     private var willTerminateObserver: NSObjectProtocol?
     private var themeObserver: NSObjectProtocol?
     private var appearanceCancellable: AnyCancellable?
+    private var retentionCancellable: AnyCancellable?
     private var observationIssueCancellable: AnyCancellable?
     private var extensionStatusCancellable: AnyCancellable?
     private var lastNotifiedObservationIssues: Set<OSObservationIssue> = []
@@ -125,6 +131,7 @@ public final class AgentStatsModel: ObservableObject {
             journalStore: self.journalStore,
             guardPolicyStore: self.guardPolicyStore,
             correlator: self.correlator,
+            retentionDays: preferences.detailedRetentionDays,
             onBatchIngested: {
                 Task { @MainActor in
                     weakSelfBox.value?.scheduleSnapshotRefresh()
@@ -140,9 +147,6 @@ public final class AgentStatsModel: ObservableObject {
             },
             onPersistenceError: { error in
                 Task { @MainActor in weakSelfBox.value?.lastErrorMessage = error }
-            },
-            onBackupError: { error in
-                Task { @MainActor in weakSelfBox.value?.backupErrorMessage = error }
             }
         )
         weakSelfBox.value = self
@@ -151,6 +155,9 @@ public final class AgentStatsModel: ObservableObject {
         do { try extensionController.restoreObservationCursors(from: historyStore) }
         catch { lastErrorMessage = error.localizedDescription }
         setupAppearanceBindings()
+        retentionCancellable = preferences.$detailedRetentionDays.dropFirst().sink { [weak self] days in
+            self?.collector.setRetentionDays(days)
+        }
         setupExtensionObservation()
         startIfNeeded()
     }
@@ -231,9 +238,6 @@ public final class AgentStatsModel: ObservableObject {
         }.count
         if repairCount > 0 {
             return ("Hook configuration needs repair", "\(repairCount) agent integration config(s) degraded.", true, false)
-        }
-        if let backupErr = backupErrorMessage {
-            return ("Database backup degraded", backupErr, true, false)
         }
         return nil
     }
@@ -323,6 +327,7 @@ public final class AgentStatsModel: ObservableObject {
             hookErrorMessage = [preferences.hookCleanupError, error.localizedDescription].compactMap { $0 }.joined(separator: "\n")
         }
         collector.setDisabledAgents(preferences.disabledHookAgents)
+        collector.setMonitoringPaused(guardPolicy.isMonitoringPaused)
         refreshIntegrations()
         extensionController.refreshStatus()
         collector.start { [weak self] in
@@ -331,11 +336,6 @@ public final class AgentStatsModel: ObservableObject {
                 self.refreshSecurityState()
                 self.collector.scanTranscriptTokens(homeDirectory: self.installer.homeDirectory)
             }
-        }
-        let storeRef = self.historyStore
-        let retentionDays = preferences.detailedRetentionDays
-        DispatchQueue.global(qos: .background).async {
-            storeRef?.prune(retentionDays: retentionDays)
         }
         refreshProcessSnapshots()
         scheduleSnapshotRefresh()
@@ -418,6 +418,7 @@ public final class AgentStatsModel: ObservableObject {
     private func handleSystemWake() {
         collector.handleSystemWake()
         collector.setDisabledAgents(preferences.disabledHookAgents)
+        collector.setMonitoringPaused(guardPolicy.isMonitoringPaused)
         refreshIntegrations()
         extensionController.refreshStatus()
         refreshProcessSnapshots()
@@ -761,11 +762,12 @@ public final class AgentStatsModel: ObservableObject {
 
     public func allSessions(for agent: AgentKind? = nil) -> [SessionRecord] {
         var byKey: [String: SessionRecord] = [:]
-        for rec in historicalSessions where agent == nil || rec.agent == agent {
+        let cutoff = nowTick.addingTimeInterval(-Double(preferences.detailedRetentionDays) * 86_400)
+        for rec in historicalSessions where (agent == nil || rec.agent == agent) && rec.lastActivityAt >= cutoff {
             byKey[rec.id] = rec
         }
         for (k, recs) in snapshot.sessionsByAgent where agent == nil || k == agent {
-            for rec in recs {
+            for rec in recs where rec.lastActivityAt >= cutoff {
                 byKey[rec.id] = byKey[rec.id].map { rec.withRecordedCallCounts(from: $0) } ?? rec
             }
         }
@@ -888,7 +890,7 @@ public final class AgentStatsModel: ObservableObject {
         let ttl: TimeInterval = oneTimeUse ? 300 : 14_400
         let mgr = self.policyManager
         let expiresAt = Date().addingTimeInterval(ttl)
-        Task { @MainActor [weak self] in
+        enqueuePolicyMutation { [weak self] in
             guard let self else { return }
             do {
                 let granted = try await mgr.grantException(
@@ -927,12 +929,22 @@ public final class AgentStatsModel: ObservableObject {
     }
 
     public func removeException(id: String) {
-        policyManager.revokeException(id: id)
+        do {
+            try policyManager.revokeException(id: id)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = "Could not revoke exception: \(error.localizedDescription)"
+        }
         refreshSecurityState()
     }
 
     public func invalidateSessionExceptions(sessionID: String, agent: AgentKind? = nil) {
-        policyManager.invalidateSessionExceptions(sessionID: sessionID, agent: agent)
+        do {
+            try policyManager.invalidateSessionExceptions(sessionID: sessionID, agent: agent)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = "Could not revoke session exceptions: \(error.localizedDescription)"
+        }
         refreshSecurityState()
     }
 
@@ -1005,7 +1017,7 @@ public final class AgentStatsModel: ObservableObject {
             return
         }
         let mgr = self.policyManager
-        Task { @MainActor [weak self] in
+        enqueuePolicyMutation { [weak self] in
             guard let self else { return }
             do {
                 self.guardPolicy = try await mgr.setSessionBlocked(sessionID, blocked: blocked)
@@ -1029,7 +1041,7 @@ public final class AgentStatsModel: ObservableObject {
             return
         }
         let mgr = self.policyManager
-        Task { @MainActor [weak self] in
+        enqueuePolicyMutation { [weak self] in
             guard let self else { return }
             do {
                 self.guardPolicy = try await mgr.setSessionReadOnly(sessionID, readOnly: readOnly)
@@ -1092,9 +1104,19 @@ public final class AgentStatsModel: ObservableObject {
             extensionController.neSnapshot?.policyVersion == guardPolicy.policyVersion
     }
 
+    private var pendingPolicyMutation: Task<Void, Never>?
+
+    private func enqueuePolicyMutation(_ action: @escaping @MainActor () async -> Void) {
+        let previous = pendingPolicyMutation
+        pendingPolicyMutation = Task { @MainActor in
+            await previous?.value
+            await action()
+        }
+    }
+
     public func setGuardMode(_ mode: GuardMode) {
         let mgr = self.policyManager
-        Task { @MainActor [weak self] in
+        enqueuePolicyMutation { [weak self] in
             guard let self else { return }
             do {
                 self.guardPolicy = try await mgr.setMode(mode)
@@ -1108,7 +1130,7 @@ public final class AgentStatsModel: ObservableObject {
     }
 
     public func setProtectionFailMode(_ failMode: ProtectionFailMode) {
-        Task { @MainActor [weak self] in
+        enqueuePolicyMutation { [weak self] in
             guard let self else { return }
             do {
                 self.guardPolicy = try await self.policyManager.setProtectionFailMode(failMode)
@@ -1121,7 +1143,7 @@ public final class AgentStatsModel: ObservableObject {
     }
 
     public func setMonitoringPaused(_ paused: Bool) {
-        Task { @MainActor [weak self] in
+        enqueuePolicyMutation { [weak self] in
             guard let self else { return }
             do {
                 self.guardPolicy = try await self.policyManager.setMonitoringPaused(paused)
@@ -1132,7 +1154,7 @@ public final class AgentStatsModel: ObservableObject {
 
     public func setProtectionPaused(_ paused: Bool) {
         let mgr = self.policyManager
-        Task { @MainActor [weak self] in
+        enqueuePolicyMutation { [weak self] in
             guard let self else { return }
             do {
                 self.guardPolicy = try await mgr.setProtectionPaused(paused)
@@ -1146,7 +1168,7 @@ public final class AgentStatsModel: ObservableObject {
     }
 
     public func setNotificationsMuted(_ muted: Bool) {
-        Task { @MainActor [weak self] in
+        enqueuePolicyMutation { [weak self] in
             guard let self else { return }
             do {
                 self.guardPolicy = try await self.policyManager.setNotificationsMuted(muted)
@@ -1156,23 +1178,23 @@ public final class AgentStatsModel: ObservableObject {
     }
 
     public func upsertRule(_ rule: GuardRule) {
-        let mgr = self.policyManager
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                self.guardPolicy = try await mgr.upsertRule(rule)
-                self.lastErrorMessage = nil
-                self.refreshIntegrations()
-            } catch {
-                self.lastErrorMessage = error.localizedDescription
-                self.refreshPolicyHealth()
-            }
+        enqueuePolicyMutation { [weak self] in await self?.applyRuleUpdate(rule) }
+    }
+
+    private func applyRuleUpdate(_ rule: GuardRule) async {
+        do {
+            guardPolicy = try await policyManager.upsertRule(rule)
+            lastErrorMessage = nil
+            refreshIntegrations()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            refreshPolicyHealth()
         }
     }
 
     public func deleteRule(id: String) {
         let mgr = self.policyManager
-        Task { @MainActor [weak self] in
+        enqueuePolicyMutation { [weak self] in
             guard let self else { return }
             do {
                 self.guardPolicy = try await mgr.deleteRule(id: id)
@@ -1186,21 +1208,25 @@ public final class AgentStatsModel: ObservableObject {
     }
 
     public func setRuleEnabled(id: String, enabled: Bool) {
-        guard var rule = guardPolicy.rule(withID: id) else { return }
-        rule.isEnabled = enabled
-        upsertRule(rule)
+        enqueuePolicyMutation { [weak self] in
+            guard let self, var rule = self.guardPolicy.rule(withID: id) else { return }
+            rule.isEnabled = enabled
+            await self.applyRuleUpdate(rule)
+        }
     }
 
     public func setRuleAction(id: String, action: RuleAction) {
-        guard var rule = guardPolicy.rule(withID: id) else { return }
-        rule.action = action
-        upsertRule(rule)
+        enqueuePolicyMutation { [weak self] in
+            guard let self, var rule = self.guardPolicy.rule(withID: id) else { return }
+            rule.action = action
+            await self.applyRuleUpdate(rule)
+        }
     }
 
     public func addApprovedWorkspace(path: String, label: String? = nil) {
         let canonical = ProtectedPaths.canonicalize(path)
         guard !canonical.isEmpty else { return }
-        Task { @MainActor [weak self] in
+        enqueuePolicyMutation { [weak self] in
             guard let self else { return }
             do {
                 self.guardPolicy = try await self.policyManager.addApprovedWorkspace(WorkspaceException(path: canonical, label: label))
@@ -1214,7 +1240,7 @@ public final class AgentStatsModel: ObservableObject {
     }
 
     public func setNotifyOnNewPublicEndpoint(_ enabled: Bool) {
-        Task { @MainActor [weak self] in
+        enqueuePolicyMutation { [weak self] in
             guard let self else { return }
             do {
                 self.guardPolicy = try await self.policyManager.setNotifyOnNewPublicEndpoint(enabled)
@@ -1224,7 +1250,7 @@ public final class AgentStatsModel: ObservableObject {
     }
 
     public func removeApprovedWorkspace(id: UUID) {
-        Task { @MainActor [weak self] in
+        enqueuePolicyMutation { [weak self] in
             guard let self else { return }
             do {
                 self.guardPolicy = try await self.policyManager.removeApprovedWorkspace(id: id)
@@ -1242,7 +1268,7 @@ public final class AgentStatsModel: ObservableObject {
 
     public func upsertDestination(_ rule: TrustedDestinationRule) {
         let mgr = self.policyManager
-        Task { @MainActor [weak self] in
+        enqueuePolicyMutation { [weak self] in
             guard let self else { return }
             do {
                 self.guardPolicy = try await mgr.upsertDestination(rule)
@@ -1257,7 +1283,7 @@ public final class AgentStatsModel: ObservableObject {
 
     public func removeTrustedDestination(id: UUID) {
         let mgr = self.policyManager
-        Task { @MainActor [weak self] in
+        enqueuePolicyMutation { [weak self] in
             guard let self else { return }
             do {
                 self.guardPolicy = try await mgr.deleteDestination(id: id)
@@ -1576,6 +1602,14 @@ public final class AgentStatsModel: ObservableObject {
 
     private func refreshProcessSnapshots() {
         guard !isSamplingProcesses, !hasPreparedTermination else { return }
+        if guardPolicy.isMonitoringPaused {
+            activePublicSockets.removeAll()
+            if extensionController.esSnapshot?.authorizationActive == true ||
+                extensionController.neSnapshot?.destinationBlockingActive == true {
+                pollOSExtensionDeltas(from: processSnapshots, audioObservations: [])
+            }
+            return
+        }
         isSamplingProcesses = true
         let monitor = processMonitor
         let home = installer.homeDirectory
@@ -1658,7 +1692,7 @@ public final class AgentStatsModel: ObservableObject {
                 esSeedBundle: seedBundle,
                 neSeeds: neSeeds
             )
-            if let neBatch, !neBatch.flows.isEmpty {
+            if !self.guardPolicy.isMonitoringPaused, let neBatch, !neBatch.flows.isEmpty {
                 let currentDisabled = self.preferences.disabledHookAgents
                 var flowsByAgent: [AgentKind: [NEFlowObservation]] = [:]
                 for flow in neBatch.flows {

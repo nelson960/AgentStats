@@ -724,18 +724,7 @@ public enum ActivitySummaryBuilder {
     }
 
     private static func sanitizeDesktopAutomationCommand(_ command: String) -> String {
-        var sanitized = command
-        let patterns: [(String, String)] = [
-            (#"(?i)\bkeystroke\s+("[^"]*"|'[^']*')"#, "keystroke [REDACTED]"),
-            (#"(?i)\bset\s+the\s+clipboard\s+to\s+("[^"]*"|'[^']*'|\S+)"#, "set the clipboard to [REDACTED]")
-        ]
-        for (pattern, replacement) in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(sanitized.startIndex..., in: sanitized)
-                sanitized = regex.stringByReplacingMatches(in: sanitized, range: range, withTemplate: replacement)
-            }
-        }
-        return sanitized
+        SecretRedactor.sanitizeSensitiveCommand(command)
     }
 
     private static func extractURLHostname(from text: String) -> String? {

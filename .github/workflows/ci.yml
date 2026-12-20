@@ -23,6 +23,11 @@ jobs:
       - name: Run Swift tests
         run: swift test
 
+      - name: Compile system extensions for both architectures
+        run: |
+          swift build -c release --arch arm64 --arch x86_64 --product AgentStatsEndpointSecurity
+          swift build -c release --arch arm64 --arch x86_64 --product AgentStatsNetworkFilter
+
       - name: Build release app bundle
         run: ./scripts/build_app.sh
 

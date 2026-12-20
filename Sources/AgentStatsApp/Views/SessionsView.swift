@@ -697,15 +697,15 @@ private struct SessionDetailInspector: View {
         InspectorField("Blocking state", blockingState)
         let controller = model.extensionController
         let scopeDescription: String = {
-            if coverage.osEnforcementAvailable {
-                return "Agent hooks + OS enforcement"
-            }
             let osSources = [
-                controller.isEndpointSecurityActive ? "ES" : nil,
-                controller.isNetworkFilterActive ? "NE" : nil
+                controller.isEndpointSecurityActive
+                    ? (coverage.osCoreFileProtectionActive
+                       ? (controller.esSnapshot?.processAuthorizationActive == true ? "core file & process protection" : "core file protection")
+                       : "ES observation") : nil,
+                controller.isNetworkFilterActive ? (model.networkDestinationBlockingActive ? "destination blocking" : "network observation") : nil
             ].compactMap { $0 }
             let hooks = readyBlockingHook ? "Blocking hooks configured" : "Blocking hooks unavailable"
-            let observation = osSources.isEmpty ? "Process/socket sampling" : "\(osSources.joined(separator: "/")) observation"
+            let observation = osSources.isEmpty ? "Process/socket sampling" : osSources.joined(separator: " · ")
             return "\(hooks) · \(observation)"
         }()
         InspectorField("Protection scope", scopeDescription)

@@ -194,7 +194,7 @@ struct SettingsView: View {
                 }
             }
 
-            if let error = model.hookErrorMessage ?? model.lastErrorMessage {
+            ForEach(Array(Set([model.hookErrorMessage, model.lastErrorMessage].compactMap { $0 })).sorted(), id: \.self) { error in
                 Text(error)
                     .font(.caption2)
                     .foregroundStyle(.red)
@@ -418,13 +418,12 @@ struct SettingsView: View {
             }
 
             HStack {
-                Text("Detailed history retention")
+                Text("History retention")
                     .font(.caption)
                 Spacer()
-                Picker("Detailed history retention", selection: $preferences.detailedRetentionDays) {
+                Picker("History retention", selection: $preferences.detailedRetentionDays) {
                     Text("30 days").tag(30)
                     Text("60 days").tag(60)
-                    Text("90 days").tag(90)
                 }
                 .labelsHidden()
                 .frame(width: 105)
@@ -548,8 +547,10 @@ struct SettingsView: View {
                     return "Enable hooks in Codex settings\(suffix)"
                 case .needsTrustApproval:
                     return "Approve hooks inside Codex\(suffix)"
-                case .ready, .unavailable:
+                case .ready:
                     return "Ready\(suffix)"
+                case .unavailable:
+                    return "Hook readiness unavailable\(suffix)"
                 }
             }
             return "Ready\(suffix)"
@@ -650,6 +651,11 @@ private struct OSExtensionsStatusRow: View {
                 .fixedSize(horizontal: false, vertical: true)
             if status == .accessRequired {
                 Text("Allow access for AgentStats Endpoint Security. macOS may require Full Disk Access, which grants broad access to your data.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if status == .restartRequired {
+                Text("Restart your Mac to finish updating this extension, then enable it again if needed.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

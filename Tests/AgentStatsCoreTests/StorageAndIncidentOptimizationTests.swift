@@ -3,6 +3,30 @@ import SQLite3
 @testable import AgentStatsCore
 
 final class StorageAndIncidentOptimizationTests: XCTestCase {
+    func testCorroborationAndCursorCommitAtomically() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try HistoryStore(databaseURL: SecureStorage.historyDatabaseURL(root: root))
+        let item = ActivityHistoryItem(id: "call", idempotencyKey: "call-key", recordKind: .toolCall,
+            timestamp: Date(), agent: .codex, sessionID: "session", category: .shell, toolName: "Bash",
+            title: "echo", summary: "echo", status: .completed, source: .harnessHook)
+        try db.upsertBatch([item])
+        var injection: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(db.databaseURL.path, &injection), SQLITE_OK)
+        defer { sqlite3_close(injection) }
+        XCTAssertEqual(sqlite3_exec(injection, "CREATE TRIGGER fail_cursor BEFORE INSERT ON schema_meta WHEN NEW.key = 'os_es_cursor' BEGIN SELECT RAISE(ABORT, 'cursor failure'); END;", nil, nil, nil), SQLITE_OK)
+        let cursor = OSObservationCursor(instanceID: UUID(), sequence: 10)
+        XCTAssertThrowsError(try db.upsertIncidentsAndAnchors([], source: .processObservation,
+            observationCursors: [.es: cursor], corroboratedToolCallKeys: [item.idempotencyKey]))
+        XCTAssertEqual(db.query(ActivityHistoryQuery()).items.first?.supportingObservationCount, 0)
+        XCTAssertNil(try db.loadObservationCursor(for: .es))
+        XCTAssertEqual(sqlite3_exec(injection, "DROP TRIGGER fail_cursor;", nil, nil, nil), SQLITE_OK)
+        XCTAssertTrue(try db.upsertIncidentsAndAnchors([], source: .processObservation,
+            observationCursors: [.es: cursor], corroboratedToolCallKeys: [item.idempotencyKey]))
+        XCTAssertEqual(db.query(ActivityHistoryQuery()).items.first?.supportingObservationCount, 1)
+        XCTAssertEqual(try db.loadObservationCursor(for: .es), cursor)
+    }
+
     func testPausedNetworkDenialAndCursorSurviveTransactionFailureAndReplay() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cursor-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -142,81 +166,38 @@ final class StorageAndIncidentOptimizationTests: XCTestCase {
         XCTAssertGreaterThan(db.query(ActivityHistoryQuery(limit: 50)).totalMatchingCount, 1)
     }
 
-    func testVerifiedSQLiteBackupsRespectRetentionClearAllAndFailureIsolation() async throws {
+    func testLegacyHistoryBackupsRemovedAfterPrimaryVerificationAndNeverRecreated() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("backup-test-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-
         let db = try HistoryStore(databaseURL: SecureStorage.historyDatabaseURL(root: root))
-        let ev = ToolEvent(
-            sessionID: "bak-s1",
-            agent: .claudeCode,
-            toolName: "Bash",
-            category: .shell,
-            activeTitle: "Running echo",
-            completedTitle: "Ran echo",
-            summary: "echo ok",
-            status: .completed
-        )
-        try db.upsertToolEvent(ev)
-
-        let b1 = try db.createVerifiedBackup(maxBackups: 2)
-        try await Task.sleep(nanoseconds: 1_100_000_000)
-        let b2 = try db.createVerifiedBackup(maxBackups: 2)
-        try await Task.sleep(nanoseconds: 1_100_000_000)
-        let b3 = try db.createVerifiedBackup(maxBackups: 2)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: b1.path), "Oldest backup should be pruned to maxBackups=2")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: b2.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: b3.path))
-
-        do {
-            let backupDB = try HistoryStore(databaseURL: b3)
-            XCTAssertTrue(try backupDB.verifyIntegrity())
-            XCTAssertEqual(backupDB.query(ActivityHistoryQuery()).totalMatchingCount, 1)
-        }
-
-        // Clear-all removes backups too
-        try db.clearAllHistory(
-            spoolDirectory: SecureStorage.spoolDirectory(root: root),
-            journalDirectory: SecureStorage.journalDirectory(root: root)
-        )
-        let survivingBackups = (try? FileManager.default.contentsOfDirectory(at: db.backupDirectoryURL, includingPropertiesForKeys: nil)) ?? []
-        XCTAssertEqual(survivingBackups.map(\.lastPathComponent), [], "Expected all backup artifacts cleared")
-
-        // Backup failure isolation: block backups directory with a regular file; primary collector ingestion must succeed!
-        try FileManager.default.removeItem(at: db.backupDirectoryURL)
-        try SecureStorage.writeUserOnlyFile(Data("not-a-directory".utf8), to: db.backupDirectoryURL)
-
-        let backupFailedExp = expectation(description: "Backup error surfaced cleanly without stopping primary DB")
-        let collector = EventCollector(
-            eventStore: EventStore(),
-            historyStore: db,
-            spoolDirectory: SecureStorage.spoolDirectory(root: root),
-            onBatchIngested: {},
-            onBackupError: { msg in
-                if msg != nil { backupFailedExp.fulfill() }
-            }
-        )
-        defer { collector.stop() }
+        let item = ToolEvent(sessionID: "bak-s1", agent: .claudeCode, toolName: "Bash", category: .shell,
+            activeTitle: "Running echo", completedTitle: "Ran echo", summary: "echo ok", status: .completed)
+        try db.upsertToolEvent(item)
+        try SecureStorage.ensureUserOnlyDirectory(db.backupDirectoryURL)
+        let oldCopy = db.backupDirectoryURL.appendingPathComponent("history-20261201-010000.sqlite")
+        let unrelated = db.backupDirectoryURL.appendingPathComponent("user-export.sqlite")
+        try SecureStorage.writeUserOnlyFile(Data("legacy history backup".utf8), to: oldCopy)
+        try SecureStorage.writeUserOnlyFile(Data("unrelated export".utf8), to: unrelated)
         let started = expectation(description: "Startup completed")
+        let collector = EventCollector(eventStore: EventStore(), historyStore: db,
+            spoolDirectory: SecureStorage.spoolDirectory(root: root), onBatchIngested: {})
+        defer { collector.stop() }
         collector.start { started.fulfill() }
-        await fulfillment(of: [started, backupFailedExp], timeout: 3.0)
+        await fulfillment(of: [started], timeout: 5)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldCopy.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
+        XCTAssertTrue(try db.verifyIntegrity())
+        XCTAssertEqual(db.query(ActivityHistoryQuery()).totalMatchingCount, 1)
 
-        collector.recordJournalItems([
-            ActivityHistoryItem.fromToolEvent(
-                ToolEvent(
-                    sessionID: "bak-s2",
-                    agent: .codex,
-                    toolName: "Read",
-                    category: .file,
-                    activeTitle: "Reading file",
-                    completedTitle: "Read file",
-                    summary: "live.swift",
-                    status: .completed
-                )
-            )
-        ])
-        try await Task.sleep(nanoseconds: 150_000_000)
+        collector.handleSystemWake()
+        collector.recordJournalItems([ActivityHistoryItem.fromToolEvent(ToolEvent(
+            sessionID: "bak-s2", agent: .codex, toolName: "Read", category: .file,
+            activeTitle: "Reading file", completedTitle: "Read file", summary: "live.swift", status: .completed))])
+        for _ in 0..<40 where db.query(ActivityHistoryQuery(searchText: "live.swift")).totalMatchingCount == 0 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
         XCTAssertEqual(db.query(ActivityHistoryQuery(searchText: "live.swift")).totalMatchingCount, 1)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: db.backupDirectoryURL.path), ["user-export.sqlite"])
     }
 
     func testEpisodeIncidentGroupingBookkeepingStdioSinkAndAnchorDedup() throws {
@@ -513,7 +494,7 @@ final class StorageAndIncidentOptimizationTests: XCTestCase {
         XCTAssertEqual(db.query(ActivityHistoryQuery(limit: 20)).totalMatchingCount, 12)
 
         // Database size limit pruning trims oldest events safely without breaking FTS
-        db.prune(retentionDays: 30, maxDatabaseBytes: 1024)
+        try db.prune(retentionDays: 30, maxDatabaseBytes: 1024)
         XCTAssertNoThrow(try db.rebuildSearchIndex())
     }
 

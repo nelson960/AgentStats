@@ -17,6 +17,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
     }
 
     private struct TrackedProcess {
+        let userID: uid_t
         let pid: Int32
         let pidVersion: Int32
         let parentPID: Int32
@@ -27,9 +28,11 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         let executablePath: String
         let startedAtMs: Int64
         var lastSeenAtMs: Int64
+        var fileIOEnrolled = false
     }
 
     private struct RecentExitAttribution {
+        let userID: uid_t
         let agent: AgentKind
         let rootPID: Int32
         let rootPIDVersion: Int32
@@ -37,58 +40,61 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
     }
 
     private struct CoalesceKey: Hashable {
+        let userID: uid_t
         let pid: Int32
         let pidVersion: Int32
         let operation: String
         let path: String
     }
 
+    private final class UserState {
+        var nextSeq: UInt64 = 1
+        var totalEventsReceived: UInt64 = 0
+        var forkCount: UInt64 = 0
+        var execCount: UInt64 = 0
+        var exitCount: UInt64 = 0
+        var fileEventsObserved: UInt64 = 0
+        var securityEventsObserved: UInt64 = 0
+        var shortLivedProcessesObserved: UInt64 = 0
+        var authenticatedXPCConnections: UInt64 = 0
+        var homeDirectory: String?
+        var sensitivePatterns: [String] = []
+        var preparedPatterns: [ProtectedPaths.PreparedPattern] = []
+
+        func allocateSequence() -> UInt64 {
+            defer { nextSeq &+= 1 }
+            return nextSeq
+        }
+    }
+
     private let logger = Logger(subsystem: SystemExtensionConstants.esBundleID, category: "es")
     private let lock = NSLock()
     private let esLifecycleLock = NSLock()
     private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
     private var listener: NSXPCListener?
 
     private var lifecycleClient: OpaquePointer?
     private var fileIOClient: OpaquePointer?
     private var authorizationClient: OpaquePointer?
     private let protectedAuthority = EndpointPolicyAuthority()
-    private let authorizationLock = NSLock()
     private var authorizationRules: [uid_t: OSFileAuthorizationPolicy] = [:]
     private var clientState: ESClientHealthState = .failed
     private var statusDetail: String = "Initializing Endpoint Security client…"
     private var lastESAttemptDate: Date?
     private var didLogFirstEvent = false
 
-    private var totalEventsReceived: UInt64 = 0
-    private var forkCount: UInt64 = 0
-    private var execCount: UInt64 = 0
-    private var exitCount: UInt64 = 0
-    private var fileEventsObserved: UInt64 = 0
-    private var securityEventsObserved: UInt64 = 0
-    private var shortLivedProcessesObserved: UInt64 = 0
+    private var users: [uid_t: UserState] = [:]
     private var lastGlobalSeqNum: UInt64?
     private var lastSeqNumByEventType: [UInt32: UInt64] = [:]
     private var ioLastGlobalSeqNum: UInt64?
     private var ioLastSeqNumByEventType: [UInt32: UInt64] = [:]
     private var sequenceDropCount: UInt64 = 0
-    private var authenticatedXPCConnections: UInt64 = 0
-
-    // Policy-synced configuration (updated on host poll)
-    private var userHomeDirectory: String?
-    private var syncedSensitivePatterns: [String] = []
-
     // Bounded lineage & cursor-indexed delta ring buffers (max 4096 each)
-    private var nextSeq: UInt64 = 1
-    private var lowestRetainedProcessSeq: UInt64 = 1
-    private var lowestRetainedFileSeq: UInt64 = 1
-    private var lowestRetainedSecuritySeq: UInt64 = 1
     private var trackedByPID: [Int32: TrackedProcess] = [:]
     private var recentlyExited: [ProcessIdentity: RecentExitAttribution] = [:]
-    private var processBuffer: [ESProcessObservation] = []
-    private var fileBuffer: [ESFileObservation] = []
-    private var securityBuffer: [ESSystemSecurityObservation] = []
+    private var processBuffer = UserObservationBuffer<ESProcessObservation>(capacity: maxBufferSize)
+    private var fileBuffer = UserObservationBuffer<ESFileObservation>(capacity: maxBufferSize)
+    private var securityBuffer = UserObservationBuffer<ESSystemSecurityObservation>(capacity: maxBufferSize)
     private var recentFileCoalesce: [CoalesceKey: Int64] = [:]
     private let ownPID = ProcessInfo.processInfo.processIdentifier
     private let instanceID = UUID()
@@ -99,25 +105,33 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
     private static let maxTrackedProcesses = 4096
     private static let maxRecentExits = 1024
 
+    private func userStateLocked(_ userID: uid_t) -> UserState {
+        if let state = users[userID] { return state }
+        let state = UserState()
+        users[userID] = state
+        return state
+    }
+
     func start() {
         let machListener = NSXPCListener(machServiceName: SystemExtensionConstants.esMachServiceName)
         machListener.delegate = self
         listener = machListener
-        machListener.resume()
         protectedAuthority.restore()
-        ensureESClientStarted()
-        refreshAuthorizationClient()
+        refreshClients()
+        machListener.resume()
         logger.info("ES observation XPC listener started on \(SystemExtensionConstants.esMachServiceName, privacy: .public)")
     }
 
     // MARK: - NSXPCListenerDelegate
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
+        let uid = newConnection.effectiveUserIdentifier
+        guard uid != 0 else { return false }
         XPCConnectionHelper.configureIncomingHostConnection(newConnection)
         newConnection.exportedInterface = NSXPCInterface(with: AgentStatsESXPCProtocol.self)
         newConnection.exportedObject = self
         lock.withLock {
-            authenticatedXPCConnections &+= 1
+            userStateLocked(uid).authenticatedXPCConnections &+= 1
         }
         newConnection.resume()
         return true
@@ -141,40 +155,74 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                   update.count <= 1_048_576 else { throw CocoaError(.fileWriteNoPermission) }
             let request = try JSONDecoder().decode(ESProtectedPolicyUpdate.self, from: update)
             let saved = try protectedAuthority.commit(request, for: uid)
-            refreshAuthorizationClient()
+            guard refreshAuthorizationClient() else {
+                throw NSError(
+                    domain: "com.agentstats.es",
+                    code: 5,
+                    userInfo: [NSLocalizedDescriptionKey: "Saved policy v\(saved.policyVersion), but Endpoint Security could not activate its authorization client."]
+                )
+            }
             encodeJSON(saved, reply: reply)
         } catch { reply(nil, error as NSError) }
     }
 
     func fetchStatus(reply: @escaping (Data?, NSError?) -> Void) {
+        guard let uid = NSXPCConnection.current()?.effectiveUserIdentifier, uid != 0 else {
+            reply(nil, CocoaError(.fileReadNoPermission) as NSError)
+            return
+        }
         autoRecheckIfMissingFDA()
-        encodeJSON(buildSnapshot(), reply: reply)
+        encodeJSON(buildSnapshot(for: uid), reply: reply)
     }
 
     func recheckClient(reply: @escaping (Data?, NSError?) -> Void) {
-        ensureESClientStarted(quietIfSameError: false)
-        refreshAuthorizationClient()
-        encodeJSON(buildSnapshot(), reply: reply)
+        guard let uid = NSXPCConnection.current()?.effectiveUserIdentifier, uid != 0 else {
+            reply(nil, CocoaError(.fileReadNoPermission) as NSError)
+            return
+        }
+        refreshClients()
+        encodeJSON(buildSnapshot(for: uid), reply: reply)
     }
 
     func fetchObservations(sinceSeq: UInt64, seedsData: Data?, reply: @escaping (Data?, NSError?) -> Void) {
+        guard let uid = NSXPCConnection.current()?.effectiveUserIdentifier, uid != 0 else {
+            reply(nil, CocoaError(.fileReadNoPermission) as NSError)
+            return
+        }
         autoRecheckIfMissingFDA()
         if let seedsData {
-            if let bundle = try? decoder.decode(ESObservationSeedBundle.self, from: seedsData) {
-                lock.withLock {
-                    if let home = bundle.userHomeDirectory, !home.isEmpty {
-                        self.userHomeDirectory = home
+            guard seedsData.count <= 1_048_576 else {
+                reply(nil, CocoaError(.fileReadTooLarge) as NSError)
+                return
+            }
+            if let bundle = try? JSONDecoder().decode(ESObservationSeedBundle.self, from: seedsData) {
+                do {
+                    let cachedHome = lock.withLock { users[uid]?.homeDirectory }
+                    let home = try cachedHome ?? protectedAuthority.homeDirectory(for: uid).path
+                    let changed = lock.withLock { users[uid]?.sensitivePatterns != bundle.sensitivePatterns || users[uid]?.homeDirectory != home }
+                    if changed {
+                        let homeURL = URL(fileURLWithPath: home, isDirectory: true)
+                        let prepared = bundle.sensitivePatterns.compactMap { ProtectedPaths.preparePattern($0, homeDirectory: homeURL) }
+                        lock.withLock {
+                            let state = userStateLocked(uid)
+                            state.homeDirectory = home
+                            state.sensitivePatterns = bundle.sensitivePatterns
+                            state.preparedPatterns = prepared
+                        }
                     }
-                    self.syncedSensitivePatterns = bundle.sensitivePatterns
+                    applyTrackedSeeds(bundle.seeds, for: uid)
+                } catch {
+                    reply(nil, error as NSError)
+                    return
                 }
-                if !bundle.seeds.isEmpty {
-                    applyTrackedSeeds(bundle.seeds)
-                }
-            } else if let seeds = try? decoder.decode([ESTrackedProcessSeed].self, from: seedsData), !seeds.isEmpty {
-                applyTrackedSeeds(seeds)
+            } else if let seeds = try? JSONDecoder().decode([ESTrackedProcessSeed].self, from: seedsData) {
+                applyTrackedSeeds(seeds, for: uid)
+            } else {
+                reply(nil, CocoaError(.fileReadCorruptFile) as NSError)
+                return
             }
         }
-        let batch = drainBatch(sinceSeq: sinceSeq)
+        let batch = drainBatch(sinceSeq: sinceSeq, for: uid)
         encodeJSON(batch, reply: reply)
     }
 
@@ -187,7 +235,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
             return true
         }
         if shouldAutoRecheck {
-            ensureESClientStarted(quietIfSameError: true)
+            refreshClients(quietIfSameError: true)
         }
     }
 
@@ -201,9 +249,14 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
 
     // MARK: - Endpoint Security Clients (Observation-Only)
 
-    private func ensureESClientStarted(quietIfSameError: Bool = false) {
-        esLifecycleLock.lock()
-        defer { esLifecycleLock.unlock() }
+    private func refreshClients(quietIfSameError: Bool = false) {
+        esLifecycleLock.withLock {
+            ensureESClientStarted(quietIfSameError: quietIfSameError)
+            refreshAuthorizationClientLocked()
+        }
+    }
+
+    private func ensureESClientStarted(quietIfSameError: Bool) {
 
         let (alreadyActive, previousState) = lock.withLock {
             let active = lifecycleClient != nil
@@ -224,9 +277,11 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                 }
             } else if result == ES_NEW_CLIENT_RESULT_ERR_NOT_PERMITTED {
                 let clients = lock.withLock {
-                    let clients = [lifecycleClient, fileIOClient].compactMap { $0 }
+                    let clients = [lifecycleClient, fileIOClient, authorizationClient].compactMap { $0 }
                     lifecycleClient = nil
                     fileIOClient = nil
+                    authorizationClient = nil
+                    authorizationRules = [:]
                     clientState = .missingFullDiskAccess
                     statusDetail = "Grant Full Disk Access to AgentStats Endpoint Security in Privacy & Security."
                     lastGlobalSeqNum = nil
@@ -236,6 +291,10 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                     return clients
                 }
                 for client in clients { es_delete_client(client) }
+                lock.withLock {
+                    trackedByPID.removeAll()
+                    recentlyExited.removeAll()
+                }
             } else {
                 lock.withLock {
                     clientState = .failed
@@ -299,12 +358,14 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
             ES_EVENT_TYPE_NOTIFY_SUDO,
             ES_EVENT_TYPE_NOTIFY_SU,
             ES_EVENT_TYPE_NOTIFY_AUTHORIZATION_PETITION,
-            ES_EVENT_TYPE_NOTIFY_GATEKEEPER_USER_OVERRIDE,
             ES_EVENT_TYPE_NOTIFY_SIGNAL,
             ES_EVENT_TYPE_NOTIFY_GET_TASK,
             ES_EVENT_TYPE_NOTIFY_CS_INVALIDATED,
             ES_EVENT_TYPE_NOTIFY_XPC_CONNECT
         ]
+        if #available(macOS 15.0, *) {
+            lifecycleEvents.append(ES_EVENT_TYPE_NOTIFY_GATEKEEPER_USER_OVERRIDE)
+        }
         if #available(macOS 15.4, *) {
             lifecycleEvents.append(ES_EVENT_TYPE_NOTIFY_TCC_MODIFY)
         }
@@ -373,8 +434,6 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         }
 
         lock.withLock {
-            if let existing = self.lifecycleClient { es_delete_client(existing) }
-            if let existingIO = self.fileIOClient { es_delete_client(existingIO) }
             self.lifecycleClient = lcClient
             self.fileIOClient = ioClient
             self.clientState = .active
@@ -382,23 +441,29 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                 ? "Observation-only process, filesystem, I/O & system-security telemetry active."
                 : "Observation-only process, filesystem & system-security telemetry active."
         }
+        let pending = lock.withLock { trackedByPID.values.filter { !$0.fileIOEnrolled }.map(\.pid) }
+        enrollFileIO(pending.compactMap { XPCConnectionHelper.liveAuditToken(forPID: $0) })
         logger.info("Endpoint Security 5C.4A observation active (fileIOClient=\(ioClient != nil)).")
     }
 
     // MARK: - Non-waivable filesystem authorization
 
-    private func refreshAuthorizationClient() {
-        authorizationLock.lock()
-        defer { authorizationLock.unlock() }
+    @discardableResult
+    private func refreshAuthorizationClient() -> Bool {
+        esLifecycleLock.withLock { refreshAuthorizationClientLocked() }
+    }
+
+    @discardableResult
+    private func refreshAuthorizationClientLocked() -> Bool {
         let proposed = protectedAuthority.snapshot().filter { !$0.value.rules.isEmpty }
         let (oldClient, unchanged, ready) = lock.withLock {
             (authorizationClient, authorizationRules == proposed, clientState == .active)
         }
-        if ready && unchanged && (oldClient != nil || proposed.isEmpty) { return }
+        if ready && unchanged && (oldClient != nil || proposed.isEmpty) { return true }
         if !ready || proposed.isEmpty {
             lock.withLock { authorizationClient = nil; authorizationRules = [:] }
             if let oldClient { es_delete_client(oldClient) }
-            return
+            return proposed.isEmpty
         }
 
         // Target-path inversion keeps authorization off the rest of the system's file I/O.
@@ -406,7 +471,11 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         let processEvents = selected.contains { $0.operations.contains(.process) }
             ? [ES_EVENT_TYPE_AUTH_SIGNAL, ES_EVENT_TYPE_AUTH_GET_TASK, ES_EVENT_TYPE_AUTH_GET_TASK_READ, ES_EVENT_TYPE_AUTH_PROC_SUSPEND_RESUME] : []
         let events = [ES_EVENT_TYPE_NOTIFY_FORK, ES_EVENT_TYPE_AUTH_OPEN, ES_EVENT_TYPE_AUTH_CREATE, ES_EVENT_TYPE_AUTH_RENAME,
-                      ES_EVENT_TYPE_AUTH_UNLINK, ES_EVENT_TYPE_AUTH_TRUNCATE, ES_EVENT_TYPE_AUTH_EXEC] + processEvents
+                      ES_EVENT_TYPE_AUTH_UNLINK, ES_EVENT_TYPE_AUTH_TRUNCATE, ES_EVENT_TYPE_AUTH_EXEC,
+                      ES_EVENT_TYPE_AUTH_LINK, ES_EVENT_TYPE_AUTH_CLONE, ES_EVENT_TYPE_AUTH_COPYFILE,
+                      ES_EVENT_TYPE_AUTH_EXCHANGEDATA, ES_EVENT_TYPE_AUTH_SETMODE, ES_EVENT_TYPE_AUTH_SETOWNER,
+                      ES_EVENT_TYPE_AUTH_SETFLAGS, ES_EVENT_TYPE_AUTH_SETACL, ES_EVENT_TYPE_AUTH_SETEXTATTR,
+                      ES_EVENT_TYPE_AUTH_DELETEEXTATTR] + processEvents
         var client: OpaquePointer?
         let result = es_new_client(&client) { [weak self] client, message in
             if message.pointee.action_type == ES_ACTION_TYPE_NOTIFY {
@@ -428,7 +497,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
             logger.error("Unable to create Endpoint Security authorization client: \(result.rawValue)")
             lock.withLock { authorizationClient = nil; authorizationRules = [:] }
             if let oldClient { es_delete_client(oldClient) }
-            return
+            return false
         }
         let inverted = es_unmute_all_target_paths(client) == ES_RETURN_SUCCESS && es_invert_muting(client, ES_MUTE_INVERSION_TYPE_TARGET_PATH) == ES_RETURN_SUCCESS
         let muted = inverted && selected.allSatisfy { rule in
@@ -436,8 +505,25 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                 es_mute_path(client, path, rule.subtree ? ES_MUTE_PATH_TYPE_TARGET_PREFIX : ES_MUTE_PATH_TYPE_TARGET_LITERAL) == ES_RETURN_SUCCESS
             }
         }
+        // A rename of an ancestor can remove a protected literal path without touching its inode.
+        var ancestorPaths = Set<String>()
+        for rule in selected where rule.operations.contains(.delete) {
+            var parent = URL(fileURLWithPath: rule.path).deletingLastPathComponent().path
+            while parent != "/" && !parent.isEmpty {
+                ancestorPaths.insert(parent)
+                parent = URL(fileURLWithPath: parent).deletingLastPathComponent().path
+            }
+        }
+        let ancestorEvents = [ES_EVENT_TYPE_AUTH_RENAME, ES_EVENT_TYPE_AUTH_UNLINK]
+        let ancestorsMuted = muted && ancestorEvents.withUnsafeBufferPointer { buffer in
+            ancestorPaths.allSatisfy { ancestor in
+                ancestor.withCString { path in
+                    es_mute_path_events(client, path, ES_MUTE_PATH_TYPE_TARGET_LITERAL, buffer.baseAddress!, buffer.count) == ES_RETURN_SUCCESS
+                }
+            }
+        }
         // Component identity is signed, so process protection must also work after app relocation.
-        let processTargets = muted && (processEvents.isEmpty || processEvents.withUnsafeBufferPointer { buffer in
+        let processTargets = ancestorsMuted && (processEvents.isEmpty || processEvents.withUnsafeBufferPointer { buffer in
             "/".withCString { path in
                 es_mute_path_events(client, path, ES_MUTE_PATH_TYPE_TARGET_PREFIX, buffer.baseAddress!, buffer.count) == ES_RETURN_SUCCESS
             }
@@ -449,10 +535,11 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
             // Do not continue enforcing an outdated policy after a configuration failure.
             lock.withLock { authorizationClient = nil; authorizationRules = [:] }
             if let oldClient { es_delete_client(oldClient) }
-            return
+            return false
         }
         lock.withLock { authorizationRules = proposed; authorizationClient = client }
         if let oldClient { es_delete_client(oldClient) }
+        return true
     }
 
     private func handleAuthorization(client: OpaquePointer, message: UnsafePointer<es_message_t>) {
@@ -467,7 +554,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         let trustedComponent = signedComponent && !isForwarder
         let processTarget = authorizationProcessTarget(msg)
         var denied: (rule: OSFileAuthorizationPolicy.Rule, path: String, operation: RuleOperation, agent: AgentKind, version: Int)?
-        if !trustedComponent && pid != ownPID {
+        if uid != 0 && !trustedComponent && pid != ownPID {
             let policy = lock.withLock { clientState == .active ? authorizationRules[uid] : nil }
             let componentTarget = processTarget.map(Self.isSignedComponent) ?? false
             let targets = authorizationTargets(msg)
@@ -479,7 +566,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
             let trackedAgent: AgentKind? = lock.withLock {
                 guard !relevantTargets.isEmpty else { return nil }
                 let actorPath = Self.esString(process.executable.pointee.path)
-                let tracked = trackedByPID[pid].flatMap { $0.pidVersion == version ? $0 : nil }
+                let tracked = trackedByPID[pid].flatMap { $0.userID == uid && $0.pidVersion == version ? $0 : nil }
                 // The new executable can issue AUTH before its EXEC notification updates inherited lineage.
                 if let direct = ProcessMonitor.classifyAgent(name: URL(fileURLWithPath: actorPath).lastPathComponent,
                                                              executablePath: actorPath, commandLine: nil) {
@@ -488,12 +575,12 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                 if let tracked { return tracked.agent }
                 if msg.version >= 4 {
                     let parent = process.parent_audit_token
-                    if let lineage = attributionFromTokenLocked(parent, nowMs: Int64(Date().timeIntervalSince1970 * 1000)) {
+                    if let lineage = attributionFromTokenLocked(parent, for: uid, nowMs: Int64(Date().timeIntervalSince1970 * 1000)) {
                         return lineage.agent
                     }
                     if msg.event_type == ES_EVENT_TYPE_AUTH_EXEC {
                         let targetParent = msg.event.exec.target.pointee.parent_audit_token
-                        if let lineage = attributionFromTokenLocked(targetParent, nowMs: Int64(Date().timeIntervalSince1970 * 1000)) {
+                        if let lineage = attributionFromTokenLocked(targetParent, for: uid, nowMs: Int64(Date().timeIntervalSince1970 * 1000)) {
                             return lineage.agent
                         }
                     }
@@ -531,17 +618,19 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
             default: detail = "Endpoint Security denied \(denied.operation.rawValue)"
             }
             lock.withLock {
-                let seq = nextSeq
-                nextSeq &+= 1
-                securityEventsObserved &+= 1
-                appendSecurityObservationLocked(ESSystemSecurityObservation(
+                let state = userStateLocked(uid)
+                let seq = state.allocateSequence()
+                state.securityEventsObserved &+= 1
+                securityBuffer.append(ESSystemSecurityObservation(
                     seq: seq, timestampMs: now, kind: "auth_denied", pid: pid, pidVersion: version,
                     targetPID: processTarget.map { audit_token_to_pid($0.audit_token) },
                     agent: denied.agent.rawValue, actorPath: Self.esString(process.executable.pointee.path),
-                    targetPathOrService: denied.path, detail: detail, signingID: signingID,
+                    targetPathOrService: processTarget.map { audit_token_to_ruid($0.audit_token) != uid } == true
+                        ? "Protected process PID \(processTarget.map { audit_token_to_pid($0.audit_token) } ?? 0)" : denied.path,
+                    detail: detail, signingID: signingID,
                     authorizationRuleID: denied.rule.id, authorizationOperation: denied.operation, authorizationPolicyVersion: denied.version,
                     authorizationEventID: UUID()
-                ))
+                ), for: uid, sequence: seq)
             }
         } else if response != ES_RESPOND_RESULT_SUCCESS {
             logger.error("Endpoint Security authorization response failed: \(response.rawValue)")
@@ -629,6 +718,26 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
             return targets
         case ES_EVENT_TYPE_AUTH_UNLINK: return single(msg.event.unlink.target, .delete)
         case ES_EVENT_TYPE_AUTH_TRUNCATE: return single(msg.event.truncate.target, .write)
+        case ES_EVENT_TYPE_AUTH_LINK:
+            let event = msg.event.link
+            return single(event.source, .write) + single(event.source, .read) +
+                (destination(event.target_dir, event.target_filename).map { [($0, .write)] } ?? [])
+        case ES_EVENT_TYPE_AUTH_CLONE:
+            let event = msg.event.clone
+            return single(event.source, .read) + (destination(event.target_dir, event.target_name).map { [($0, .write)] } ?? [])
+        case ES_EVENT_TYPE_AUTH_COPYFILE:
+            let event = msg.event.copyfile
+            let targets = event.target_file.map { single($0, .write) } ??
+                (destination(event.target_dir, event.target_name).map { [($0, .write)] } ?? [])
+            return single(event.source, .read) + targets
+        case ES_EVENT_TYPE_AUTH_EXCHANGEDATA:
+            return single(msg.event.exchangedata.file1, .write) + single(msg.event.exchangedata.file2, .write)
+        case ES_EVENT_TYPE_AUTH_SETMODE: return single(msg.event.setmode.target, .write)
+        case ES_EVENT_TYPE_AUTH_SETOWNER: return single(msg.event.setowner.target, .write)
+        case ES_EVENT_TYPE_AUTH_SETFLAGS: return single(msg.event.setflags.target, .write)
+        case ES_EVENT_TYPE_AUTH_SETACL: return single(msg.event.setacl.target, .write)
+        case ES_EVENT_TYPE_AUTH_SETEXTATTR: return single(msg.event.setextattr.target, .write)
+        case ES_EVENT_TYPE_AUTH_DELETEEXTATTR: return single(msg.event.deleteextattr.target, .write)
         case ES_EVENT_TYPE_AUTH_EXEC: return single(msg.event.exec.target.pointee.executable, .execute)
         default:
             return authorizationProcessTarget(msg).map { single($0.executable, .process) } ?? []
@@ -637,53 +746,49 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
 
     // MARK: - Seed Enrollment (Existing Running Agents)
 
-    private func applyTrackedSeeds(_ seeds: [ESTrackedProcessSeed]) {
-        let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+    private func applyTrackedSeeds(_ seeds: [ESTrackedProcessSeed], for uid: uid_t) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         var tokensToEnroll: [audit_token_t] = []
-
         for seed in seeds {
-            guard seed.pid > 0, seed.pid != ownPID, let agent = AgentKind(rawValue: seed.agent) else { continue }
-            var bsd = proc_bsdinfo()
-            let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
-            guard proc_pidinfo(seed.pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize else { continue }
-            if seed.startTimeSeconds > 0 &&
-                (bsd.pbi_start_tvsec != seed.startTimeSeconds || bsd.pbi_start_tvusec != seed.startTimeMicroseconds) {
-                continue
-            }
-
-            if let token = XPCConnectionHelper.liveAuditToken(forPID: seed.pid) {
-                let pidVer = audit_token_to_pidversion(token)
-                let shouldEnroll: Bool = lock.withLock {
-                    let existing = trackedByPID[seed.pid]
-                    if existing?.pidVersion == pidVer {
-                        return false
-                    }
-                    let path = Self.procPath(pid: seed.pid) ?? ""
-                    trackedByPID[seed.pid] = TrackedProcess(
-                        pid: seed.pid,
-                        pidVersion: pidVer,
-                        parentPID: Int32(bsd.pbi_ppid),
-                        parentPIDVersion: 0,
-                        rootPID: seed.pid,
-                        rootPIDVersion: pidVer,
-                        agent: agent,
-                        executablePath: path,
-                        startedAtMs: seed.startTimeSeconds > 0 ? Int64(seed.startTimeSeconds) * 1000 : nowMs,
-                        lastSeenAtMs: nowMs
-                    )
-                    return true
+            guard seed.pid != ownPID, let agent = AgentKind(rawValue: seed.agent),
+                  let identity = ProcessMonitor.verifiedObservationSeed(
+                    pid: seed.pid, userID: uid, startTimeSeconds: seed.startTimeSeconds,
+                    startTimeMicroseconds: seed.startTimeMicroseconds
+                  ) else { continue }
+            let pidVer = audit_token_to_pidversion(identity.token)
+            let path = Self.procPath(pid: seed.pid) ?? ""
+            let shouldEnroll = lock.withLock {
+                if let existing = trackedByPID[seed.pid], existing.userID == uid, existing.pidVersion == pidVer {
+                    return !existing.fileIOEnrolled
                 }
-                if shouldEnroll {
-                    tokensToEnroll.append(token)
-                }
+                pruneTrackingStateLocked(nowMs: nowMs)
+                trackedByPID[seed.pid] = TrackedProcess(
+                    userID: uid, pid: seed.pid, pidVersion: pidVer,
+                    parentPID: Int32(identity.info.pbi_ppid), parentPIDVersion: 0,
+                    rootPID: seed.pid, rootPIDVersion: pidVer, agent: agent,
+                    executablePath: path, startedAtMs: Int64(seed.startTimeSeconds) * 1000,
+                    lastSeenAtMs: nowMs
+                )
+                return true
             }
+            if shouldEnroll { tokensToEnroll.append(identity.token) }
         }
+        enrollFileIO(tokensToEnroll)
+    }
 
-        if !tokensToEnroll.isEmpty {
-            let ioClient = lock.withLock { fileIOClient }
-            if let ioClient {
-                for var token in tokensToEnroll {
-                    _ = es_mute_process(ioClient, &token)
+    // Client deletion detaches under this same lock before draining callbacks.
+    private func enrollFileIO(_ tokens: [audit_token_t]) {
+        guard !tokens.isEmpty else { return }
+        lock.withLock {
+            guard let client = fileIOClient else { return }
+            for var token in tokens {
+                let pid = audit_token_to_pid(token)
+                let version = audit_token_to_pidversion(token)
+                guard var tracked = trackedByPID[pid], tracked.pidVersion == version,
+                      tracked.userID == audit_token_to_ruid(token), !tracked.fileIOEnrolled else { continue }
+                if es_mute_process(client, &token) == ES_RETURN_SUCCESS {
+                    tracked.fileIOEnrolled = true
+                    trackedByPID[pid] = tracked
                 }
             }
         }
@@ -748,8 +853,6 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
             handleSu(msg: msg, nowMs: nowMs)
         case ES_EVENT_TYPE_NOTIFY_AUTHORIZATION_PETITION:
             handleAuthPetition(msg: msg, nowMs: nowMs)
-        case ES_EVENT_TYPE_NOTIFY_GATEKEEPER_USER_OVERRIDE:
-            handleGatekeeperOverride(msg: msg, nowMs: nowMs)
         case ES_EVENT_TYPE_NOTIFY_SIGNAL:
             handleSignal(msg: msg, nowMs: nowMs)
         case ES_EVENT_TYPE_NOTIFY_GET_TASK:
@@ -761,20 +864,28 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         default:
             if #available(macOS 15.4, *), msg.event_type == ES_EVENT_TYPE_NOTIFY_TCC_MODIFY {
                 handleTCCModify(msg: msg, nowMs: nowMs)
+            } else if #available(macOS 15.0, *), msg.event_type == ES_EVENT_TYPE_NOTIFY_GATEKEEPER_USER_OVERRIDE {
+                handleGatekeeperOverride(msg: msg, nowMs: nowMs)
             }
         }
     }
 
     private func recordSequenceStats(_ msg: es_message_t, isFileIOClient: Bool) {
         lock.withLock {
-            totalEventsReceived &+= 1
-            if !isFileIOClient {
-                switch msg.event_type {
-                case ES_EVENT_TYPE_NOTIFY_FORK: forkCount &+= 1
-                case ES_EVENT_TYPE_NOTIFY_EXEC: execCount &+= 1
-                case ES_EVENT_TYPE_NOTIFY_EXIT: exitCount &+= 1
-                default: break
+            let uid = audit_token_to_ruid(msg.process.pointee.audit_token)
+            if uid != 0 {
+                let state = userStateLocked(uid)
+                state.totalEventsReceived &+= 1
+                if !isFileIOClient {
+                    switch msg.event_type {
+                    case ES_EVENT_TYPE_NOTIFY_FORK: state.forkCount &+= 1
+                    case ES_EVENT_TYPE_NOTIFY_EXEC: state.execCount &+= 1
+                    case ES_EVENT_TYPE_NOTIFY_EXIT: state.exitCount &+= 1
+                    default: break
+                    }
                 }
+            }
+            if !isFileIOClient {
                 if msg.version >= 4 {
                     if let prev = lastGlobalSeqNum, msg.global_seq_num > prev &+ 1 {
                         sequenceDropCount &+= (msg.global_seq_num - prev - 1)
@@ -812,30 +923,32 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         let childPID = audit_token_to_pid(childProc.audit_token)
         let childVer = audit_token_to_pidversion(childProc.audit_token)
 
-        guard childPID > 0, childPID != ownPID, parentPID != ownPID else { return }
+        let uid = audit_token_to_ruid(childProc.audit_token)
+        guard uid != 0, audit_token_to_ruid(parentProc.audit_token) == uid,
+              childPID > 0, childPID != ownPID, parentPID != ownPID else { return }
 
         var tokensToEnroll: [audit_token_t] = []
-        let ioClient: OpaquePointer? = lock.withLock {
+        lock.withLock {
             pruneTrackingStateLocked(nowMs: nowMs)
             if let child = trackedByPID[childPID] {
                 let forkMs = Int64(msg.time.tv_sec) * 1000 + Int64(msg.time.tv_nsec) / 1_000_000
-                if child.pidVersion == childVer || child.lastSeenAtMs >= forkMs { return nil }
+                if child.userID == uid && (child.pidVersion == childVer || child.lastSeenAtMs >= forkMs) { return }
             }
             var attribution: (agent: AgentKind, rootPID: Int32, rootPIDVersion: Int32)?
-            if let existing = trackedByPID[parentPID], existing.pidVersion == parentVer {
+            if let existing = trackedByPID[parentPID], existing.userID == uid, existing.pidVersion == parentVer {
                 attribution = (existing.agent, existing.rootPID, existing.rootPIDVersion)
             } else if let exitParent = recentlyExited[ProcessIdentity(pid: parentPID, pidVersion: parentVer)],
-                      exitParent.expiresAtMs >= nowMs {
+                      exitParent.userID == uid, exitParent.expiresAtMs >= nowMs {
                 attribution = (exitParent.agent, exitParent.rootPID, exitParent.rootPIDVersion)
             } else if msg.version >= 4,
-                      let viaResp = attributionFromTokenLocked(parentProc.responsible_audit_token, nowMs: nowMs) {
+                      let viaResp = attributionFromTokenLocked(parentProc.responsible_audit_token, for: uid, nowMs: nowMs) {
                 attribution = viaResp
             } else {
                 let parentExec = Self.esString(parentProc.executable.pointee.path)
                 let parentName = URL(fileURLWithPath: parentExec).lastPathComponent
                 if let classified = ProcessMonitor.classifyAgent(name: parentName, executablePath: parentExec, commandLine: nil) {
                     let parentTracked = TrackedProcess(
-                        pid: parentPID,
+                        userID: uid, pid: parentPID,
                         pidVersion: parentVer,
                         parentPID: parentProc.ppid,
                         parentPIDVersion: msg.version >= 4 ? audit_token_to_pidversion(parentProc.parent_audit_token) : 0,
@@ -852,10 +965,10 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                 }
             }
 
-            guard let resolved = attribution else { return nil }
+            guard let resolved = attribution else { return }
             let childExec = Self.esString(childProc.executable.pointee.path)
             trackedByPID[childPID] = TrackedProcess(
-                pid: childPID,
+                userID: uid, pid: childPID,
                 pidVersion: childVer,
                 parentPID: parentPID,
                 parentPIDVersion: parentVer,
@@ -867,14 +980,8 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                 lastSeenAtMs: nowMs
             )
             tokensToEnroll.append(childProc.audit_token)
-            return fileIOClient
         }
-
-        if let ioClient {
-            for var token in tokensToEnroll {
-                _ = es_mute_process(ioClient, &token)
-            }
-        }
+        enrollFileIO(tokensToEnroll)
     }
 
     private func handleExec(msg: es_message_t, nowMs: Int64) {
@@ -887,23 +994,20 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         let ppid = target.ppid
         let parentVer = msg.version >= 4 ? audit_token_to_pidversion(target.parent_audit_token) : 0
 
-        guard pid > 0, pid != ownPID else { return }
+        let uid = audit_token_to_ruid(target.audit_token)
+        guard uid != 0, pid > 0, pid != ownPID, audit_token_to_ruid(preProc.audit_token) == uid else { return }
 
         let execPath = Self.esString(target.executable.pointee.path)
         let execName = URL(fileURLWithPath: execPath).lastPathComponent
-        let lowerName = execName.lowercased()
-        let lowerExec = execPath.lowercased()
-        if lowerName.contains("agentstats") || lowerName.contains("event-forwarder") || lowerExec.contains("agentstats") {
-            return
-        }
+        if Self.isSignedComponent(target) { return }
 
         let cmdLine = Self.extractRedactedCommandLine(execEvent: msg.event.exec)
         let directClassification = ProcessMonitor.classifyAgent(name: execName, executablePath: execPath, commandLine: cmdLine)
 
-        let (resolved, ioClient): ((agent: AgentKind, rootPID: Int32, rootPIDVersion: Int32, isNewRoot: Bool)?, OpaquePointer?) = lock.withLock {
+        let resolved: (agent: AgentKind, rootPID: Int32, rootPIDVersion: Int32)? = lock.withLock {
             pruneTrackingStateLocked(nowMs: nowMs)
             var lineage = (prePID == pid ? trackedByPID[pid] : nil)
-            if lineage?.pidVersion != preVer {
+            if lineage?.userID != uid || lineage?.pidVersion != preVer {
                 lineage = nil
             }
             if lineage == nil {
@@ -911,51 +1015,46 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                     let parentTok = target.parent_audit_token
                     let pPid = audit_token_to_pid(parentTok)
                     let pVer = audit_token_to_pidversion(parentTok)
-                    if let parentEntry = trackedByPID[pPid], parentEntry.pidVersion == pVer {
+                    if let parentEntry = trackedByPID[pPid], parentEntry.userID == uid, parentEntry.pidVersion == pVer {
                         lineage = parentEntry
-                    } else if let exitParent = recentlyExited[ProcessIdentity(pid: pPid, pidVersion: pVer)], exitParent.expiresAtMs >= nowMs {
+                    } else if let exitParent = recentlyExited[ProcessIdentity(pid: pPid, pidVersion: pVer)], exitParent.userID == uid, exitParent.expiresAtMs >= nowMs {
                         lineage = TrackedProcess(
-                            pid: pPid, pidVersion: pVer, parentPID: 0, parentPIDVersion: 0,
+                            userID: uid, pid: pPid, pidVersion: pVer, parentPID: 0, parentPIDVersion: 0,
                             rootPID: exitParent.rootPID, rootPIDVersion: exitParent.rootPIDVersion,
                             agent: exitParent.agent, executablePath: "", startedAtMs: nowMs, lastSeenAtMs: nowMs
                         )
-                    } else if let resp = attributionFromTokenLocked(target.responsible_audit_token, nowMs: nowMs) {
+                    } else if let resp = attributionFromTokenLocked(target.responsible_audit_token, for: uid, nowMs: nowMs) {
                         lineage = TrackedProcess(
-                            pid: pid, pidVersion: pidVer, parentPID: ppid, parentPIDVersion: parentVer,
+                            userID: uid, pid: pid, pidVersion: pidVer, parentPID: ppid, parentPIDVersion: parentVer,
                             rootPID: resp.rootPID, rootPIDVersion: resp.rootPIDVersion,
                             agent: resp.agent, executablePath: execPath, startedAtMs: nowMs, lastSeenAtMs: nowMs
                         )
                     }
-                } else if let parentEntry = trackedByPID[ppid] {
+                } else if let parentEntry = trackedByPID[ppid], parentEntry.userID == uid {
                     lineage = parentEntry
                 }
             }
 
             if let direct = directClassification {
                 if let existing = lineage, existing.agent == direct {
-                    return ((direct, existing.rootPID, existing.rootPIDVersion, false), fileIOClient)
+                    return (direct, existing.rootPID, existing.rootPIDVersion)
                 }
-                return ((direct, pid, pidVer, true), fileIOClient)
+                return (direct, pid, pidVer)
             }
             if let existing = lineage {
-                return ((existing.agent, existing.rootPID, existing.rootPIDVersion, false), fileIOClient)
+                return (existing.agent, existing.rootPID, existing.rootPIDVersion)
             }
-            return (nil, nil)
+            return nil
         }
 
         guard let resolved else { return }
-
-        var targetToken = target.audit_token
-        if let ioClient {
-            _ = es_mute_process(ioClient, &targetToken)
-        }
 
         let cwd: String? = (msg.version >= 3) ? Self.optionalESString(msg.event.exec.cwd.pointee.path) : nil
         let signingID = Self.optionalESString(target.signing_id)
 
         let shouldLogFirst: Bool = lock.withLock {
             trackedByPID[pid] = TrackedProcess(
-                pid: pid,
+                userID: uid, pid: pid,
                 pidVersion: pidVer,
                 parentPID: ppid,
                 parentPIDVersion: parentVer,
@@ -967,8 +1066,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                 lastSeenAtMs: nowMs
             )
 
-            let seq = nextSeq
-            nextSeq &+= 1
+            let seq = userStateLocked(uid).allocateSequence()
             let obs = ESProcessObservation(
                 seq: seq,
                 timestampMs: nowMs,
@@ -987,15 +1085,16 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                 startedAtMs: nowMs,
                 exitCode: nil
             )
-            appendProcessObservationLocked(obs)
+            processBuffer.append(obs, for: uid, sequence: seq)
             if !didLogFirstEvent {
                 didLogFirstEvent = true
                 return true
             }
             return false
         }
+        enrollFileIO([target.audit_token])
         if shouldLogFirst {
-            logger.info("First ES agent exec observed: agent=\(resolved.agent.rawValue, privacy: .public) pid=\(pid) exec=\(execPath, privacy: .public)")
+            logger.info("First ES agent exec observed: agent=\(resolved.agent.rawValue, privacy: .public) pid=\(pid) exec=\(execPath, privacy: .private)")
         }
     }
 
@@ -1004,14 +1103,14 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         let pid = audit_token_to_pid(proc.audit_token)
         let pidVer = audit_token_to_pidversion(proc.audit_token)
 
+        let uid = audit_token_to_ruid(proc.audit_token)
+        guard uid != 0 else { return }
         let tracked: TrackedProcess? = lock.withLock {
-            guard let existing = trackedByPID[pid], existing.pidVersion == pidVer else { return nil }
+            guard let existing = trackedByPID[pid], existing.userID == uid, existing.pidVersion == pidVer else { return nil }
             trackedByPID.removeValue(forKey: pid)
-            if recentlyExited.count >= Self.maxRecentExits {
-                recentlyExited = recentlyExited.filter { $0.value.expiresAtMs >= nowMs }
-            }
+            pruneRecentExitsLocked(nowMs: nowMs)
             recentlyExited[ProcessIdentity(pid: pid, pidVersion: pidVer)] = RecentExitAttribution(
-                agent: existing.agent,
+                userID: uid, agent: existing.agent,
                 rootPID: existing.rootPID,
                 rootPIDVersion: existing.rootPIDVersion,
                 expiresAtMs: nowMs + 30_000
@@ -1037,10 +1136,9 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
 
         lock.withLock {
             if nowMs - tracked.startedAtMs < 1500 && tracked.pid != tracked.rootPID {
-                shortLivedProcessesObserved &+= 1
+                userStateLocked(uid).shortLivedProcessesObserved &+= 1
             }
-            let seq = nextSeq
-            nextSeq &+= 1
+            let seq = userStateLocked(uid).allocateSequence()
             let obs = ESProcessObservation(
                 seq: seq,
                 timestampMs: nowMs,
@@ -1059,7 +1157,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                 startedAtMs: tracked.startedAtMs,
                 exitCode: exitCode
             )
-            appendProcessObservationLocked(obs)
+            processBuffer.append(obs, for: uid, sequence: seq)
         }
     }
 
@@ -1121,7 +1219,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         let openEvent = msg.event.open
         let rawPath = Self.esString(openEvent.file.pointee.path)
         guard !rawPath.isEmpty else { return }
-        let isSensitive = isSensitivePath(rawPath)
+        let isSensitive = isSensitivePath(rawPath, for: tracked.userID)
         guard isSensitive else { return }
         let isWriteOpen = (openEvent.fflag & FWRITE) != 0
         recordFileEvent(
@@ -1317,6 +1415,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         )
     }
 
+    @available(macOS 15.0, *)
     private func handleGatekeeperOverride(msg: es_message_t, nowMs: Int64) {
         let ev = msg.event.gatekeeper_user_override.pointee
         guard let actor = resolveSecurityActor(msg: msg, primary: msg.process, secondary: nil, nowMs: nowMs) else { return }
@@ -1346,10 +1445,11 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         guard [SIGKILL, SIGTERM, SIGSTOP, SIGABRT, SIGHUP].contains(sig) else { return }
         let targetProc = ev.target.pointee
         let targetPID = audit_token_to_pid(targetProc.audit_token)
-        let targetPath = Self.esString(targetProc.executable.pointee.path)
         let targetsAgentStats = targetPID == ownPID || Self.isSignedComponent(targetProc)
 
         let actorProc = (msg.version >= 9 ? ev.instigator : nil) ?? msg.process
+        let targetPath = audit_token_to_ruid(targetProc.audit_token) == audit_token_to_ruid(actorProc.pointee.audit_token)
+            ? Self.esString(targetProc.executable.pointee.path) : "pid \(targetPID)"
         let actorPID = audit_token_to_pid(actorProc.pointee.audit_token)
         guard actorPID != targetPID, actorPID != ownPID else { return }
 
@@ -1368,11 +1468,15 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
 
         guard let tracked = trackedSubmitter(forProc: actorProc.pointee, msgVersion: msg.version) else { return }
         // Ignore intra-agent-tree cleanup signals (e.g. timeout killing own child).
-        let targetRoot = lock.withLock { trackedByPID[targetPID]?.rootPID }
+        let targetRoot = lock.withLock {
+            trackedByPID[targetPID].flatMap {
+                $0.userID == tracked.userID && $0.pidVersion == audit_token_to_pidversion(targetProc.audit_token) ? $0.rootPID : nil
+            }
+        }
         if targetRoot == tracked.rootPID { return }
         recordSecurityEvent(
             kind: "signal",
-            actor: (pid: tracked.pid, ver: tracked.pidVersion, agent: tracked.agent, path: Self.esString(actorProc.pointee.executable.pointee.path), signingID: Self.optionalESString(actorProc.pointee.signing_id)),
+            actor: (userID: tracked.userID, pid: tracked.pid, ver: tracked.pidVersion, agent: tracked.agent, path: Self.esString(actorProc.pointee.executable.pointee.path), signingID: Self.optionalESString(actorProc.pointee.signing_id)),
             targetPID: targetPID,
             targetPathOrService: targetPath,
             detail: "signal \(sig) -> pid \(targetPID)",
@@ -1401,7 +1505,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         let actorPID = audit_token_to_pid(actorProc.audit_token)
         guard actorPID != targetPID, actorPID != ownPID else { return }
 
-        let targetPath = Self.esString(targetProc.executable.pointee.path)
+        let targetPath = audit_token_to_ruid(targetProc.audit_token) == audit_token_to_ruid(msg.process.pointee.audit_token) ? Self.esString(targetProc.executable.pointee.path) : "pid \(targetPID)"
         let actorPath = Self.esString(actorProc.executable.pointee.path)
         let targetsAgentStats = targetPID == ownPID || Self.isSignedComponent(targetProc)
         let trackedActor = trackedSubmitter(forProc: actorProc, msgVersion: msg.version)
@@ -1424,11 +1528,15 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         }
 
         guard let tracked = trackedActor else { return }
-        let targetRoot = lock.withLock { trackedByPID[targetPID]?.rootPID }
+        let targetRoot = lock.withLock {
+            trackedByPID[targetPID].flatMap {
+                $0.userID == tracked.userID && $0.pidVersion == audit_token_to_pidversion(targetProc.audit_token) ? $0.rootPID : nil
+            }
+        }
         if targetRoot == tracked.rootPID { return }
         recordSecurityEvent(
             kind: kind,
-            actor: (pid: tracked.pid, ver: tracked.pidVersion, agent: tracked.agent, path: Self.esString(actorProc.executable.pointee.path), signingID: Self.optionalESString(actorProc.signing_id)),
+            actor: (userID: tracked.userID, pid: tracked.pid, ver: tracked.pidVersion, agent: tracked.agent, path: Self.esString(actorProc.executable.pointee.path), signingID: Self.optionalESString(actorProc.signing_id)),
             targetPID: targetPID,
             targetPathOrService: targetPath,
             detail: "\(kind) -> pid \(targetPID)",
@@ -1448,7 +1556,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         guard let tracked = trackedSubmitter(forProc: proc, msgVersion: msg.version) else { return }
         recordSecurityEvent(
             kind: "cs_invalidated",
-            actor: (pid: tracked.pid, ver: tracked.pidVersion, agent: tracked.agent, path: path, signingID: Self.optionalESString(proc.signing_id)),
+            actor: (userID: tracked.userID, pid: tracked.pid, ver: tracked.pidVersion, agent: tracked.agent, path: path, signingID: Self.optionalESString(proc.signing_id)),
             targetPID: pid,
             targetPathOrService: path,
             detail: "Code signature invalidated",
@@ -1462,7 +1570,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         let dev = msg.event.pty_grant.dev
         recordSecurityEvent(
             kind: "pty_grant",
-            actor: (pid: tracked.pid, ver: tracked.pidVersion, agent: tracked.agent, path: Self.esString(proc.executable.pointee.path), signingID: Self.optionalESString(proc.signing_id)),
+            actor: (userID: tracked.userID, pid: tracked.pid, ver: tracked.pidVersion, agent: tracked.agent, path: Self.esString(proc.executable.pointee.path), signingID: Self.optionalESString(proc.signing_id)),
             targetPID: nil,
             targetPathOrService: "dev \(dev)",
             detail: "PTY device \(dev)",
@@ -1477,7 +1585,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         guard !service.isEmpty, Self.isSecurityRelevantXPCService(service) else { return }
         recordSecurityEvent(
             kind: "xpc_connect",
-            actor: (pid: tracked.pid, ver: tracked.pidVersion, agent: tracked.agent, path: Self.esString(proc.executable.pointee.path), signingID: Self.optionalESString(proc.signing_id)),
+            actor: (userID: tracked.userID, pid: tracked.pid, ver: tracked.pidVersion, agent: tracked.agent, path: Self.esString(proc.executable.pointee.path), signingID: Self.optionalESString(proc.signing_id)),
             targetPID: nil,
             targetPathOrService: service,
             detail: "XPC service \(service)",
@@ -1487,7 +1595,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
 
     // MARK: - Actor & Submission Helpers
 
-    private typealias SecurityActor = (pid: Int32, ver: Int32, agent: AgentKind?, path: String, signingID: String?)
+    private typealias SecurityActor = (userID: uid_t, pid: Int32, ver: Int32, agent: AgentKind?, path: String, signingID: String?)
 
     private func resolveSecurityActor(
         msg: es_message_t,
@@ -1499,6 +1607,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
             guard let proc = candidate?.pointee else { continue }
             if let tracked = trackedSubmitter(forProc: proc, msgVersion: msg.version) {
                 return (
+                    userID: tracked.userID,
                     pid: audit_token_to_pid(proc.audit_token),
                     ver: audit_token_to_pidversion(proc.audit_token),
                     agent: tracked.agent,
@@ -1515,6 +1624,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         let ver = audit_token_to_pidversion(proc.audit_token)
         let trackedAgent = trackedSubmitter(forProc: proc, msgVersion: 8)?.agent
         return (
+            userID: audit_token_to_ruid(proc.audit_token),
             pid: pid,
             ver: ver,
             agent: trackedAgent,
@@ -1529,20 +1639,21 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
 
     private func trackedSubmitter(forProc proc: es_process_t, msgVersion: UInt32) -> TrackedProcess? {
         let pid = audit_token_to_pid(proc.audit_token)
-        guard pid > 0, pid != ownPID else { return nil }
+        let uid = audit_token_to_ruid(proc.audit_token)
+        guard uid != 0, pid > 0, pid != ownPID, !Self.isSignedComponent(proc) else { return nil }
         let pidVer = audit_token_to_pidversion(proc.audit_token)
         let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
         return lock.withLock {
             let executablePath = Self.esString(proc.executable.pointee.path)
-            let tracked = trackedByPID[pid].flatMap { $0.pidVersion == pidVer ? $0 : nil }
+            let tracked = trackedByPID[pid].flatMap { $0.userID == uid && $0.pidVersion == pidVer ? $0 : nil }
             if let tracked, tracked.executablePath == executablePath { return tracked }
             if let direct = ProcessMonitor.classifyAgent(name: URL(fileURLWithPath: executablePath).lastPathComponent,
                                                          executablePath: executablePath, commandLine: nil) {
                 if let tracked, tracked.agent == direct { return tracked }
-                let parent = msgVersion >= 4 ? attributionFromTokenLocked(proc.parent_audit_token, nowMs: nowMs) : nil
+                let parent = msgVersion >= 4 ? attributionFromTokenLocked(proc.parent_audit_token, for: uid, nowMs: nowMs) : nil
                 let sameAgentParent = parent?.agent == direct ? parent : nil
                 return TrackedProcess(
-                    pid: pid, pidVersion: pidVer, parentPID: proc.ppid,
+                    userID: uid, pid: pid, pidVersion: pidVer, parentPID: proc.ppid,
                     parentPIDVersion: msgVersion >= 4 ? audit_token_to_pidversion(proc.parent_audit_token) : 0,
                     rootPID: sameAgentParent?.rootPID ?? pid, rootPIDVersion: sameAgentParent?.rootPIDVersion ?? pidVer,
                     agent: direct, executablePath: executablePath, startedAtMs: nowMs, lastSeenAtMs: nowMs
@@ -1553,12 +1664,10 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                 let pTok = proc.parent_audit_token
                 let pPID = audit_token_to_pid(pTok)
                 let pVer = audit_token_to_pidversion(pTok)
-                if let parentEntry = trackedByPID[pPID], parentEntry.pidVersion == pVer {
-                    return parentEntry
-                }
-                if let resp = attributionFromTokenLocked(proc.responsible_audit_token, nowMs: nowMs) {
+                if let resp = attributionFromTokenLocked(pTok, for: uid, nowMs: nowMs) ??
+                    attributionFromTokenLocked(proc.responsible_audit_token, for: uid, nowMs: nowMs) {
                     return TrackedProcess(
-                        pid: pid,
+                        userID: uid, pid: pid,
                         pidVersion: pidVer,
                         parentPID: pPID,
                         parentPIDVersion: pVer,
@@ -1587,26 +1696,26 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
     ) {
         let primaryPath = destinationPath ?? rawPath
         guard !primaryPath.isEmpty else { return }
-        let sensitive = sensitiveOverride ?? (isSensitivePath(rawPath) || (destinationPath.map(isSensitivePath) ?? false))
+        let uid = audit_token_to_ruid(proc.audit_token)
+        guard uid != 0, tracked.userID == uid else { return }
+        let sensitive = sensitiveOverride ?? (isSensitivePath(rawPath, for: uid) || (destinationPath.map { isSensitivePath($0, for: uid) } ?? false))
         if !sensitive && Self.shouldIgnoreNoisyPath(primaryPath) {
             return
         }
 
         let signingID = Self.optionalESString(proc.signing_id)
-        let key = CoalesceKey(pid: tracked.pid, pidVersion: tracked.pidVersion, operation: operation, path: primaryPath)
+        let key = CoalesceKey(userID: uid, pid: tracked.pid, pidVersion: tracked.pidVersion, operation: operation, path: primaryPath)
 
         lock.withLock {
             if let prev = recentFileCoalesce[key], nowMs - prev < 800 {
                 return
             }
-            if recentFileCoalesce.count >= Self.maxBufferSize {
-                recentFileCoalesce = recentFileCoalesce.filter { nowMs - $0.value < 5000 }
-            }
+            pruneCoalescingLocked(nowMs: nowMs)
             recentFileCoalesce[key] = nowMs
 
-            fileEventsObserved &+= 1
-            let seq = nextSeq
-            nextSeq &+= 1
+            let state = userStateLocked(uid)
+            state.fileEventsObserved &+= 1
+            let seq = state.allocateSequence()
             let obs = ESFileObservation(
                 seq: seq,
                 timestampMs: nowMs,
@@ -1621,7 +1730,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                 isSensitivePath: sensitive,
                 detail: detail
             )
-            appendFileObservationLocked(obs)
+            fileBuffer.append(obs, for: uid, sequence: seq)
         }
     }
 
@@ -1633,7 +1742,9 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         detail: String?,
         nowMs: Int64
     ) {
+        guard actor.userID != 0 else { return }
         let key = CoalesceKey(
+            userID: actor.userID,
             pid: actor.pid,
             pidVersion: actor.ver,
             operation: kind,
@@ -1643,14 +1754,12 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
             if let prev = recentFileCoalesce[key], nowMs - prev < 1500 {
                 return
             }
-            if recentFileCoalesce.count >= Self.maxBufferSize {
-                recentFileCoalesce = recentFileCoalesce.filter { nowMs - $0.value < 5000 }
-            }
+            pruneCoalescingLocked(nowMs: nowMs)
             recentFileCoalesce[key] = nowMs
 
-            securityEventsObserved &+= 1
-            let seq = nextSeq
-            nextSeq &+= 1
+            let state = userStateLocked(actor.userID)
+            state.securityEventsObserved &+= 1
+            let seq = state.allocateSequence()
             let obs = ESSystemSecurityObservation(
                 seq: seq,
                 timestampMs: nowMs,
@@ -1664,23 +1773,43 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                 detail: detail,
                 signingID: actor.signingID
             )
-            appendSecurityObservationLocked(obs)
+            securityBuffer.append(obs, for: actor.userID, sequence: seq)
         }
     }
 
     // MARK: - Locked Helpers
 
-    private func attributionFromTokenLocked(_ token: audit_token_t, nowMs: Int64) -> (agent: AgentKind, rootPID: Int32, rootPIDVersion: Int32)? {
+    private func attributionFromTokenLocked(_ token: audit_token_t, for uid: uid_t, nowMs: Int64) -> (agent: AgentKind, rootPID: Int32, rootPIDVersion: Int32)? {
         let pid = audit_token_to_pid(token)
         let ver = audit_token_to_pidversion(token)
-        guard pid > 0 else { return nil }
-        if let entry = trackedByPID[pid], entry.pidVersion == ver {
+        guard uid != 0, audit_token_to_ruid(token) == uid, pid > 0 else { return nil }
+        if let entry = trackedByPID[pid], entry.userID == uid, entry.pidVersion == ver {
             return (entry.agent, entry.rootPID, entry.rootPIDVersion)
         }
-        if let exited = recentlyExited[ProcessIdentity(pid: pid, pidVersion: ver)], exited.expiresAtMs >= nowMs {
+        if let exited = recentlyExited[ProcessIdentity(pid: pid, pidVersion: ver)], exited.userID == uid, exited.expiresAtMs >= nowMs {
             return (exited.agent, exited.rootPID, exited.rootPIDVersion)
         }
         return nil
+    }
+
+    private func pruneCoalescingLocked(nowMs: Int64) {
+        guard recentFileCoalesce.count >= Self.maxBufferSize else { return }
+        recentFileCoalesce = recentFileCoalesce.filter { nowMs - $0.value < 5000 }
+        if recentFileCoalesce.count >= Self.maxBufferSize {
+            for (key, _) in recentFileCoalesce.sorted(by: { $0.value < $1.value }).prefix(1024) {
+                recentFileCoalesce.removeValue(forKey: key)
+            }
+        }
+    }
+
+    private func pruneRecentExitsLocked(nowMs: Int64) {
+        guard recentlyExited.count >= Self.maxRecentExits else { return }
+        recentlyExited = recentlyExited.filter { $0.value.expiresAtMs >= nowMs }
+        if recentlyExited.count >= Self.maxRecentExits {
+            for (key, _) in recentlyExited.sorted(by: { $0.value.expiresAtMs < $1.value.expiresAtMs }).prefix(256) {
+                recentlyExited.removeValue(forKey: key)
+            }
+        }
     }
 
     private func pruneTrackingStateLocked(nowMs: Int64) {
@@ -1690,110 +1819,56 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
                 trackedByPID.removeValue(forKey: k)
             }
         }
-        if recentlyExited.count >= Self.maxRecentExits {
-            recentlyExited = recentlyExited.filter { $0.value.expiresAtMs >= nowMs }
-        }
+        pruneRecentExitsLocked(nowMs: nowMs)
     }
 
-    private func appendProcessObservationLocked(_ obs: ESProcessObservation) {
-        processBuffer.append(obs)
-        if processBuffer.count > Self.maxBufferSize {
-            processBuffer.removeFirst(processBuffer.count - Self.maxBufferSize)
-            if let first = processBuffer.first {
-                lowestRetainedProcessSeq = max(lowestRetainedProcessSeq, first.seq)
-            }
-        }
+    private func snapshotLocked(for uid: uid_t, resident: UInt64, footprint: UInt64) -> ESExtensionStatusSnapshot {
+        let state = userStateLocked(uid)
+        let authorizationActive = clientState == .active && authorizationClient != nil && authorizationRules[uid]?.rules.isEmpty == false
+        return ESExtensionStatusSnapshot(
+            state: clientState,
+            statusDetail: authorizationActive ? statusDetail.replacingOccurrences(of: "Observation-only", with: "Core protection and") : statusDetail,
+            extensionPID: ownPID,
+            totalEventsReceived: state.totalEventsReceived,
+            forkCount: state.forkCount,
+            execCount: state.execCount,
+            exitCount: state.exitCount,
+            fileEventsObserved: state.fileEventsObserved,
+            securityEventsObserved: state.securityEventsObserved,
+            shortLivedProcessesObserved: state.shortLivedProcessesObserved,
+            trackedProcessCount: trackedByPID.values.filter { $0.userID == uid }.count,
+            sequenceDropCount: sequenceDropCount,
+            authenticatedXPCConnections: state.authenticatedXPCConnections,
+            residentBytes: resident,
+            physicalFootprintBytes: footprint,
+            recentProcesses: processBuffer.recent(for: uid, limit: 12),
+            supportsProtectedPolicy: true,
+            authorizationActive: authorizationActive,
+            processAuthorizationActive: clientState == .active && authorizationClient != nil &&
+                authorizationRules[uid]?.rules.contains { $0.operations.contains(.process) } == true,
+            instanceID: instanceID
+        )
     }
 
-    private func appendFileObservationLocked(_ obs: ESFileObservation) {
-        fileBuffer.append(obs)
-        if fileBuffer.count > Self.maxBufferSize {
-            fileBuffer.removeFirst(fileBuffer.count - Self.maxBufferSize)
-            if let first = fileBuffer.first {
-                lowestRetainedFileSeq = max(lowestRetainedFileSeq, first.seq)
-            }
-        }
+    private func buildSnapshot(for uid: uid_t) -> ESExtensionStatusSnapshot {
+        let mem = XPCConnectionHelper.currentProcessMemoryBytes()
+        return lock.withLock { snapshotLocked(for: uid, resident: mem.resident, footprint: mem.footprint) }
     }
 
-    private func appendSecurityObservationLocked(_ obs: ESSystemSecurityObservation) {
-        securityBuffer.append(obs)
-        if securityBuffer.count > Self.maxBufferSize {
-            securityBuffer.removeFirst(securityBuffer.count - Self.maxBufferSize)
-            if let first = securityBuffer.first {
-                lowestRetainedSecuritySeq = max(lowestRetainedSecuritySeq, first.seq)
-            }
-        }
-    }
-
-    private func buildSnapshot() -> ESExtensionStatusSnapshot {
+    private func drainBatch(sinceSeq: UInt64, for uid: uid_t) -> ESObservationBatch {
         let mem = XPCConnectionHelper.currentProcessMemoryBytes()
         return lock.withLock {
-            ESExtensionStatusSnapshot(
-                state: clientState,
-                statusDetail: statusDetail,
-                extensionPID: ProcessInfo.processInfo.processIdentifier,
-                totalEventsReceived: totalEventsReceived,
-                forkCount: forkCount,
-                execCount: execCount,
-                exitCount: exitCount,
-                fileEventsObserved: fileEventsObserved,
-                securityEventsObserved: securityEventsObserved,
-                shortLivedProcessesObserved: shortLivedProcessesObserved,
-                trackedProcessCount: trackedByPID.count,
-                sequenceDropCount: sequenceDropCount,
-                authenticatedXPCConnections: authenticatedXPCConnections,
-                residentBytes: mem.resident,
-                physicalFootprintBytes: mem.footprint,
-                recentProcesses: Array(processBuffer.suffix(12).reversed()),
-                supportsProtectedPolicy: true,
-                authorizationActive: clientState == .active && authorizationClient != nil &&
-                    NSXPCConnection.current().map { authorizationRules[$0.effectiveUserIdentifier]?.rules.isEmpty == false } == true,
-                processAuthorizationActive: clientState == .active && authorizationClient != nil &&
-                    NSXPCConnection.current().map { authorizationRules[$0.effectiveUserIdentifier]?.rules.contains { $0.operations.contains(.process) } == true } == true,
-                instanceID: instanceID
-            )
-        }
-    }
-
-    private func drainBatch(sinceSeq: UInt64) -> ESObservationBatch {
-        let mem = XPCConnectionHelper.currentProcessMemoryBytes()
-        return lock.withLock {
-            let procEvents = processBuffer.filter { $0.seq > sinceSeq }
-            let fileEvents = fileBuffer.filter { $0.seq > sinceSeq }
-            let secEvents = securityBuffer.filter { $0.seq > sinceSeq }
-            let minRetained = max(lowestRetainedProcessSeq, max(lowestRetainedFileSeq, lowestRetainedSecuritySeq))
-            let droppedBefore = (sinceSeq > 0 && sinceSeq + 1 < minRetained) ? minRetained : nil
-            let snap = ESExtensionStatusSnapshot(
-                state: clientState,
-                statusDetail: statusDetail,
-                extensionPID: ProcessInfo.processInfo.processIdentifier,
-                totalEventsReceived: totalEventsReceived,
-                forkCount: forkCount,
-                execCount: execCount,
-                exitCount: exitCount,
-                fileEventsObserved: fileEventsObserved,
-                securityEventsObserved: securityEventsObserved,
-                shortLivedProcessesObserved: shortLivedProcessesObserved,
-                trackedProcessCount: trackedByPID.count,
-                sequenceDropCount: sequenceDropCount,
-                authenticatedXPCConnections: authenticatedXPCConnections,
-                residentBytes: mem.resident,
-                physicalFootprintBytes: mem.footprint,
-                recentProcesses: Array(processBuffer.suffix(12).reversed()),
-                supportsProtectedPolicy: true,
-                authorizationActive: clientState == .active && authorizationClient != nil &&
-                    NSXPCConnection.current().map { authorizationRules[$0.effectiveUserIdentifier]?.rules.isEmpty == false } == true,
-                processAuthorizationActive: clientState == .active && authorizationClient != nil &&
-                    NSXPCConnection.current().map { authorizationRules[$0.effectiveUserIdentifier]?.rules.contains { $0.operations.contains(.process) } == true } == true,
-                instanceID: instanceID
-            )
-            return ESObservationBatch(
-                snapshot: snap,
-                nextSeq: nextSeq &- 1,
-                droppedBeforeSeq: droppedBefore,
-                processEvents: procEvents,
-                fileEvents: fileEvents,
-                securityEvents: secEvents
+            ESObservationBatch(
+                snapshot: snapshotLocked(for: uid, resident: mem.resident, footprint: mem.footprint),
+                nextSeq: userStateLocked(uid).nextSeq &- 1,
+                droppedBeforeSeq: [
+                    processBuffer.droppedBefore(for: uid, since: sinceSeq),
+                    fileBuffer.droppedBefore(for: uid, since: sinceSeq),
+                    securityBuffer.droppedBefore(for: uid, since: sinceSeq)
+                ].compactMap { $0 }.max(),
+                processEvents: processBuffer.observations(for: uid, since: sinceSeq),
+                fileEvents: fileBuffer.observations(for: uid, since: sinceSeq),
+                securityEvents: securityBuffer.observations(for: uid, since: sinceSeq)
             )
         }
     }
@@ -1802,7 +1877,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
 
     private static func esString(_ token: es_string_token_t) -> String {
         guard token.length > 0, let ptr = token.data else { return "" }
-        return String(cString: ptr)
+        return String(decoding: UnsafeRawBufferPointer(start: ptr, count: token.length), as: UTF8.self)
     }
 
     private static func optionalESString(_ token: es_string_token_t) -> String? {
@@ -1825,7 +1900,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
             }
         }
         guard !parts.isEmpty else { return nil }
-        return SecretRedactor.redact(parts.joined(separator: " "), maxLength: 280)
+        return SecretRedactor.redact(SecretRedactor.sanitizeSensitiveCommand(parts.joined(separator: " ")), maxLength: 280)
     }
 
     private static func procPath(pid: Int32) -> String? {
@@ -1835,7 +1910,7 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
         return String(cString: buf)
     }
 
-    private func isSensitivePath(_ path: String) -> Bool {
+    private func isSensitivePath(_ path: String, for uid: uid_t) -> Bool {
         let lower = path.lowercased()
         let name = URL(fileURLWithPath: lower).lastPathComponent
         if name == ".env" || name.hasPrefix(".env.") ||
@@ -1852,23 +1927,8 @@ final class ESObservationDaemon: NSObject, NSXPCListenerDelegate, AgentStatsESXP
             lower.contains("/library/application support/agentstats/") {
             return true
         }
-        let synced: (home: String?, patterns: [String]) = lock.withLock {
-            (userHomeDirectory, syncedSensitivePatterns)
-        }
-        for pattern in synced.patterns {
-            let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !trimmed.isEmpty else { continue }
-            let resolved: String
-            if trimmed.hasPrefix("~/"), let home = synced.home {
-                resolved = home.lowercased() + "/" + trimmed.dropFirst(2)
-            } else {
-                resolved = trimmed
-            }
-            if lower == resolved || lower.hasPrefix(resolved) || lower.contains(resolved) {
-                return true
-            }
-        }
-        return false
+        let patterns = lock.withLock { users[uid]?.preparedPatterns ?? [] }
+        return patterns.contains { $0.matches(path) }
     }
 
     private static func isSecurityRelevantXPCService(_ service: String) -> Bool {

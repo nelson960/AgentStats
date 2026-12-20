@@ -404,6 +404,25 @@ public actor EventStore {
         droppedEventsCount = 0
     }
 
+    public func pruneHistory(before cutoff: Date) -> Bool {
+        let previousRecentCount = recentEvents.count
+        let previousCompletionCount = lastCompletedByAgent.count
+        recentEvents.removeAll { $0.timestamp < cutoff }
+        let retainedIDs = Set(recentEvents.map(\.id))
+        recentIndexByCallKey = recentIndexByCallKey.filter { retainedIDs.contains($0.value) }
+        lastCompletedByAgent = lastCompletedByAgent.filter { $0.value.timestamp >= cutoff }
+        var changed = recentEvents.count != previousRecentCount || lastCompletedByAgent.count != previousCompletionCount
+        for agent in Array(sessionRecordsByAgent.keys) {
+            let expired = Set(sessionRecordsByAgent[agent]?.values.filter { $0.lastActivityAt < cutoff }.map(\.sessionID) ?? [])
+            guard !expired.isEmpty else { continue }
+            changed = true
+            sessionRecordsByAgent[agent] = sessionRecordsByAgent[agent]?.filter { !expired.contains($0.key) }
+            sessionSourcesByAgent[agent] = sessionSourcesByAgent[agent]?.filter { !expired.contains($0.key) }
+            activeSessionsByAgent[agent] = activeSessionsByAgent[agent]?.filter { !expired.contains($0.key) }
+        }
+        return changed
+    }
+
     public func updateTokenAggregation(_ aggregation: SessionAggregationSnapshot) {
         tokenAggregation = aggregation
     }
@@ -1241,6 +1260,14 @@ public actor EventStore {
         var event = previous
         fillOperationDetails(in: &event, from: envelope)
         event.duration = envelope.reportedDuration ?? previous.duration
+        let reportedStatus: ToolStatus = envelope.isInterrupt ? .cancelled : (envelope.phase == .toolFail ? .failed : .completed)
+        if previous.status != reportedStatus &&
+            (previous.status == .unknown || previous.status == .running || reportedStatus == .failed || reportedStatus == .cancelled) {
+            event.status = reportedStatus
+            event.completedAt = max(event.timestamp, envelope.receivedAt)
+            event.exitCode = envelope.exitCode ?? event.exitCode
+            event.errorMessage = envelope.errorMessage ?? event.errorMessage
+        }
         guard event != previous else { return nil }
         event.ingestedAt = ingestedAt
         recentEvents[index] = event
@@ -1330,8 +1357,9 @@ public actor EventStore {
         liveClaudeSessionIDs: Set<String>?,
         startupCatchUpCutoff: Date? = nil,
         now: Date = Date()
-    ) -> [SessionRecord] {
+    ) -> (sessions: [SessionRecord], closedCalls: [ToolEvent]) {
         var changed: [SessionRecord] = []
+        var closedCalls: [ToolEvent] = []
 
         for agent in inactiveAgents {
             // Leave sessions with activity inside a short startup grace window untouched to avoid racing hook arrival.
@@ -1339,7 +1367,7 @@ public actor EventStore {
                 ev.agent == agent && now.timeIntervalSince(ev.timestamp) > 20 ? key : nil
             }
             if !staleCallKeys.isEmpty {
-                _ = closeCalls(staleCallKeys, status: .unknown)
+                closedCalls += closeCalls(staleCallKeys, status: .unknown)
             }
             activeInvocations = activeInvocations.filter {
                 !($0.value.agent == agent && now.timeIntervalSince($0.value.lastProgressAt) > 20)
@@ -1388,7 +1416,7 @@ public actor EventStore {
             }
         }
 
-        return changed
+        return (changed, closedCalls)
     }
 
     private func demoteFinishedWorkingSessions() {

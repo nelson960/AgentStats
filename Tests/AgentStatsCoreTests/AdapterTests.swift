@@ -20,6 +20,13 @@ final class AdapterTests: XCTestCase {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data(json.utf8).write(to: file)
         }
+        // Resuming an old conversation changes transcript mtime, but may leave its directory old.
+        let conversation = antigravity.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let brain = conversation.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-30 * 86_400)], ofItemAtPath: conversation.path)
+        for index in 0..<25 {
+            try FileManager.default.createDirectory(at: brain.appendingPathComponent("newer-\(index)"), withIntermediateDirectories: true)
+        }
         let claudeModel = try XCTUnwrap(ModelTranscriptReader.latest(in: home, for: .claudeCode))
         let antigravityModel = try XCTUnwrap(ModelTranscriptReader.latest(in: home, for: .antigravity))
         XCTAssertEqual(claudeModel.sessionID, "claude-thread")

@@ -3,6 +3,22 @@ import SQLite3
 @testable import AgentStatsCore
 
 final class TokenNormalizationAndSessionTests: XCTestCase {
+    func testHydratedInvocationAndReplayedObservationDoNotDoubleCount() async {
+        let agg = SessionAggregator()
+        let now = Date()
+        let usage = TokenUsageRecord(inputNonCached: 10, cachedInput: 0, outputVisible: 4, reasoningOutput: 0)
+        let invocation = ModelInvocationRecord(invocationID: "request:message", sessionID: "s", agent: .claudeCode,
+            startedAt: now, completedAt: now, tokens: usage)
+        await agg.hydrate(invocations: [invocation], sessions: [])
+        _ = await agg.ingest([ParsedTokenObservation(agent: .claudeCode, sessionID: "s",
+            invocationID: invocation.invocationID, startedAt: now, completedAt: now, usage: usage,
+            attributionScope: .conversationTurn)])
+        let snapshot = await agg.snapshot(sessions: [:], now: now)
+        let key = SessionAggregator.sessionKey(agent: .claudeCode, sessionID: "s")
+        XCTAssertEqual(snapshot.invocationsBySession[key]?.count, 1)
+        XCTAssertEqual(snapshot.directTokensBySession[key]?.knownTotalTokens, 14)
+    }
+
     func testRecursiveSubagentAggregationPreservesCacheCreationAndPartialCompleteness() async {
         let agg = SessionAggregator()
         let now = Date()

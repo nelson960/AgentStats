@@ -2,7 +2,7 @@
 
 All notable changes to AgentStats are documented in this file.
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-21
 
 ### Added
 
@@ -10,7 +10,7 @@ All notable changes to AgentStats are documented in this file.
 - Optional macOS Endpoint Security observation and scoped enforcement of protected files, executables, and processes.
 - Optional Network Filter observation and explicit destination blocking.
 - Authenticated system policy storage, revision checks, and scoped session restrictions that preserve native harness security policies.
-- Configurable detailed history retention, source and attribution information, incident evidence links, and bulk alert acknowledgement.
+- Configurable 30- or 60-day local history retention (default 60), source and attribution information, incident evidence links, and bulk alert acknowledgement.
 
 ### Fixed
 
@@ -22,7 +22,15 @@ All notable changes to AgentStats are documented in this file.
 - Corrected audio stream start detection for persistent audio clients and preserved separate starts in history.
 - Recognized Antigravity command exit status from its reported result metadata without retaining tool output.
 - Corrected storage-limit pruning so reusable database pages, obsolete search index segments, and transient WAL frames do not cause recent activity to be deleted unnecessarily.
-- Clarified quit behavior and independent system-extension coverage. Updated Developer ID and universal build packaging.
+- Isolated Endpoint Security and Network Filter observation buffers, policy path matching, process identities and cursors by the authenticated macOS account.
+- Corrected Endpoint Security client teardown, FDA recovery, scoped filesystem metadata and link authorization, and macOS 14 event availability.
+- Serialized Guard policy edits and committed OS corroboration with durable observation cursors. Preserved reconciled tool states and corrected session-token replay.
+- Retired recurring full history backups, reclaimed reusable SQLite space in bounded maintenance passes, and applied the same retention period to activity, incidents and session/token history.
+- Improved Codex hook trust-state detection, including pre-tool trust approval and disabled hook settings.
+- Redacted known clipboard payloads and simulated typed text before storing activity metadata.
+- Preserved denied-operation records while monitoring is paused and surfaced scoped exception removal failures.
+- Clarified quit behavior and independent system-extension coverage.
+- Updated Developer ID signing, notarization, universal app packaging, and release documentation.
 
 ## [0.2.0] - 2026-12-07
 

@@ -34,7 +34,7 @@ public final class JournalStore: @unchecked Sendable {
         }
     }
 
-    public static let defaultRetentionDays = 30
+    public static let defaultRetentionDays = HistoryStore.defaultDetailedRetentionDays
     public static let defaultMaxTotalBytes: UInt64 = 512 * 1024 * 1024
 
     public func prune(retentionDays: Int = defaultRetentionDays, maxTotalBytes: UInt64 = defaultMaxTotalBytes) {
@@ -58,7 +58,8 @@ public final class JournalStore: @unchecked Sendable {
         _ directory: URL,
         retentionDays: Int = defaultRetentionDays,
         maxAge: TimeInterval? = nil,
-        maxTotalBytes: UInt64? = defaultMaxTotalBytes
+        maxTotalBytes: UInt64? = defaultMaxTotalBytes,
+        canRemove: (URL) -> Bool = { _ in true }
     ) {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(
@@ -77,7 +78,7 @@ public final class JournalStore: @unchecked Sendable {
             let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
             guard let modified = values?.contentModificationDate else { continue }
             let size = UInt64(max(0, values?.fileSize ?? 0))
-            if modified < cutoff {
+            if modified < cutoff && canRemove(url) {
                 try? fm.removeItem(at: url)
             } else if maxTotalBytes != nil {
                 surviving.append((url, modified, size))
@@ -88,9 +89,14 @@ public final class JournalStore: @unchecked Sendable {
         guard let maxTotalBytes else { return }
         var totalSize = surviving.reduce(UInt64(0)) { $0 + $1.size }
         if totalSize > maxTotalBytes {
-            for item in surviving.sorted(by: { $0.modified < $1.modified }) where totalSize > maxTotalBytes {
-                try? fm.removeItem(at: item.url)
-                totalSize = totalSize >= item.size ? (totalSize - item.size) : 0
+            for item in surviving.sorted(by: { $0.modified < $1.modified }) where totalSize > maxTotalBytes && canRemove(item.url) {
+                do {
+                    try fm.removeItem(at: item.url)
+                    totalSize = totalSize >= item.size ? (totalSize - item.size) : 0
+                } catch {
+                    // Keep the remaining byte count accurate when removal fails.
+                    continue
+                }
             }
         }
     }

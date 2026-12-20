@@ -146,7 +146,7 @@ public enum HookGuardEvaluator {
             annotated = normalized
         }
 
-        let shouldSpool = !policy.isMonitoringPaused || finalResult.isDenied
+        let shouldSpool = isAppLive && (!policy.isMonitoringPaused || finalResult.isDenied)
         return HookGuardOutcome(
             responseAction: finalResult.responseAction,
             annotatedEnvelope: annotated,

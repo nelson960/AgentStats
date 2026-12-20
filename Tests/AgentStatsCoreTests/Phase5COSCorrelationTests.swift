@@ -455,4 +455,57 @@ final class Phase5COSCorrelationTests: XCTestCase {
         XCTAssertLessThan(elapsedMs, 1500.0)
         print("BENCH phase5c_2000_events elapsed_ms=\(String(format: "%.2f", elapsedMs)) items=\(out.historyItems.count)")
     }
+
+    func testESProcessSanitizesClipboardAndKeystrokeTextAndKeepsTCPUDPFlowsDistinct() async throws {
+        let now = Date()
+        let startMs = Int64((now.timeIntervalSince1970 * 1000.0).rounded())
+        let esBatch = ESObservationBatch(
+            snapshot: ESExtensionStatusSnapshot(state: .active, statusDetail: "ok", extensionPID: 99),
+            nextSeq: 2,
+            processEvents: [
+                ESProcessObservation(
+                    seq: 1, timestampMs: startMs, eventKind: "exec",
+                    pid: 801, pidVersion: 1, parentPID: 100, rootPID: 100, rootPIDVersion: 1,
+                    agent: AgentKind.codex.rawValue, executablePath: "/usr/bin/osascript",
+                    commandLine: "osascript -e 'tell application \"System Events\" to keystroke \"es-secret-pass\"'",
+                    workingDirectory: "/tmp", signingID: "com.apple.osascript", startedAtMs: startMs
+                ),
+                ESProcessObservation(
+                    seq: 2, timestampMs: startMs + 5, eventKind: "exit",
+                    pid: 801, pidVersion: 1, parentPID: 100, rootPID: 100, rootPIDVersion: 1,
+                    agent: AgentKind.codex.rawValue, executablePath: "/usr/bin/osascript",
+                    signingID: "com.apple.osascript", startedAtMs: startMs, exitCode: 0
+                )
+            ]
+        )
+        let neBatch = NEFlowBatch(
+            snapshot: NEExtensionStatusSnapshot(state: .active, statusDetail: "ok", extensionPID: 98),
+            nextSeq: 2,
+            flows: [
+                NEFlowObservation(
+                    seq: 1, timestampMs: startMs, sourcePID: 802, sourcePIDVersion: 1, appPID: 100,
+                    agent: AgentKind.codex.rawValue, remoteHostname: "api.example.com",
+                    remoteEndpoint: "93.184.216.34:443", socketProtocol: IPPROTO_TCP, direction: "outbound",
+                    bytesInbound: 400, bytesOutbound: 600
+                ),
+                NEFlowObservation(
+                    seq: 2, timestampMs: startMs + 1, sourcePID: 802, sourcePIDVersion: 1, appPID: 100,
+                    agent: AgentKind.codex.rawValue, remoteHostname: "api.example.com",
+                    remoteEndpoint: "93.184.216.34:443", socketProtocol: IPPROTO_UDP, direction: "outbound",
+                    bytesInbound: 100, bytesOutbound: 100
+                )
+            ]
+        )
+        let out = OSObservationCorrelator().process(
+            esBatch: esBatch, neBatch: neBatch, snapshot: EventStoreSnapshot(), processSnapshots: [:],
+            disabledAgents: [], policy: GuardPolicySnapshot.defaultPolicy(),
+            correlator: ActivityCorrelator(), now: now
+        )
+        let procItem = try XCTUnwrap(out.historyItems.first(where: { $0.recordKind == .processObservation }))
+        XCTAssertFalse(procItem.summary.contains("es-secret-pass"))
+        XCTAssertFalse((procItem.argumentsSummary ?? "").contains("es-secret-pass"))
+        let flowItems = out.historyItems.filter { $0.recordKind == .socketObservation }
+        XCTAssertEqual(flowItems.count, 2)
+        XCTAssertEqual(Set(flowItems.compactMap(\.observedByteCount)), Set([1000, 200]))
+    }
 }

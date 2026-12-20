@@ -371,7 +371,8 @@ public final class ProcessMonitor: @unchecked Sendable {
         let pathLower = (executablePath ?? "").lowercased()
 
         // Never match AgentStats itself, its hook forwarder, or web browsers
-        if nameLower.contains("agentstats") || nameLower.contains("event-forwarder") || pathLower.contains("agentstats") {
+        if ["agentstats", "agentstatsendpointsecurity", "agentstatsnetworkfilter", "event-forwarder"].contains(nameLower) ||
+            pathLower.contains("/agentstats.app/") {
             return nil
         }
         if pathLower.contains("/google chrome.app/") || pathLower.contains("/safari.app/") ||
@@ -397,6 +398,29 @@ public final class ProcessMonitor: @unchecked Sendable {
             return .antigravity
         }
         return nil
+    }
+
+    /// An enrolled PID must still belong to the authenticated account and have the same birth and kernel identity.
+    public static func verifiedObservationSeed(
+        pid: Int32, userID: UInt32, startTimeSeconds: UInt64, startTimeMicroseconds: UInt64,
+        expectedVersion: Int32 = 0
+    ) -> (token: audit_token_t, info: proc_bsdinfo)? {
+        guard userID != 0, pid > 1, startTimeSeconds > 0 else { return nil }
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        func readIdentity() -> proc_bsdinfo? {
+            var info = proc_bsdinfo()
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+                  info.pbi_ruid == userID, info.pbi_start_tvsec == startTimeSeconds,
+                  info.pbi_start_tvusec == startTimeMicroseconds else { return nil }
+            return info
+        }
+        guard readIdentity() != nil,
+              let token = XPCConnectionHelper.liveAuditToken(forPID: pid),
+              audit_token_to_ruid(token) == userID,
+              audit_token_to_pidversion(token) > 0,
+              expectedVersion == 0 || audit_token_to_pidversion(token) == expectedVersion,
+              let current = readIdentity() else { return nil }
+        return (token, current)
     }
 
     /// Bounded live ancestry lookup for authorization when fork notifications have not arrived.

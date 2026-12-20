@@ -17,7 +17,8 @@ public struct OSFileAuthorizationPolicy: Sendable, Equatable {
 
         public func matchesResource(path candidate: String, operation: RuleOperation) -> Bool {
             guard operations.contains(operation) else { return false }
-            return candidate == path || (subtree && candidate.hasPrefix(path + "/"))
+            return candidate == path || (subtree && candidate.hasPrefix(path + "/")) ||
+                (operation == .delete && candidate != "/" && path.hasPrefix(candidate + "/"))
         }
     }
 

@@ -177,9 +177,10 @@ public actor SessionAggregator {
                 attributionScope: obs.attributionScope
             )
 
-            if let existing = bucket.invocationsByDedupKey[obs.dedupKey] {
+            let dedupKey = "\(obs.agent.rawValue)|\(obs.sessionID)|\(obs.invocationID)"
+            if let existing = bucket.invocationsByDedupKey[dedupKey] {
                 let merged = mergeInvocation(existing: existing, incoming: record)
-                bucket.invocationsByDedupKey[obs.dedupKey] = merged
+                bucket.invocationsByDedupKey[dedupKey] = merged
                 dirtyInvocations.append(merged)
             } else {
                 if bucket.invocationOrder.count >= Self.maxInvocationsPerSession {
@@ -188,8 +189,8 @@ public actor SessionAggregator {
                         Self.recordEvictedInvocation(evictedInv, into: &bucket)
                     }
                 }
-                bucket.invocationOrder.append(obs.dedupKey)
-                bucket.invocationsByDedupKey[obs.dedupKey] = record
+                bucket.invocationOrder.append(dedupKey)
+                bucket.invocationsByDedupKey[dedupKey] = record
                 dirtyInvocations.append(record)
             }
 
@@ -447,6 +448,8 @@ public actor SessionAggregator {
     }
 
     private func evictOldestSessions(targetCount: Int) {
+        let today = SpoolPaths.dayKey(for: Date())
+        evictedTodayByDayKeyAndAgent = evictedTodayByDayKeyAndAgent.filter { $0.key >= today }
         let overflow = max(0, sessionsByKey.count - targetCount)
         guard overflow > 0 else { return }
         let victims = sessionsByKey.values.sorted { $0.lastActivityAt < $1.lastActivityAt }.prefix(overflow).map(\.sessionKey)
@@ -455,14 +458,17 @@ public actor SessionAggregator {
                 var allDirect = bucket.invocationOrder.compactMap { bucket.invocationsByDedupKey[$0]?.tokens }
                 if let ev = bucket.evictedDirectUsage { allDirect.append(ev) }
                 if !allDirect.isEmpty {
-                    evictedLifetimeByAgent[bucket.agent, default: []].append(TokenUsageRecord.combine(allDirect))
+                    evictedLifetimeByAgent[bucket.agent] = [TokenUsageRecord.combine((evictedLifetimeByAgent[bucket.agent] ?? []) + allDirect)]
                 }
-                for (day, rec) in bucket.evictedTodayUsageByDayKey {
-                    evictedTodayByDayKeyAndAgent[day, default: [:]][bucket.agent, default: []].append(rec)
+                for (day, rec) in bucket.evictedTodayUsageByDayKey where day >= today {
+                    let existing = evictedTodayByDayKeyAndAgent[day]?[bucket.agent] ?? []
+                    evictedTodayByDayKeyAndAgent[day, default: [:]][bucket.agent] = [TokenUsageRecord.combine(existing + [rec])]
                 }
                 for inv in bucket.invocationsByDedupKey.values {
                     let day = SpoolPaths.dayKey(for: inv.completedAt ?? inv.startedAt)
-                    evictedTodayByDayKeyAndAgent[day, default: [:]][bucket.agent, default: []].append(inv.tokens)
+                    guard day >= today else { continue }
+                    let existing = evictedTodayByDayKeyAndAgent[day]?[bucket.agent] ?? []
+                    evictedTodayByDayKeyAndAgent[day, default: [:]][bucket.agent] = [TokenUsageRecord.combine(existing + [inv.tokens])]
                 }
             }
         }

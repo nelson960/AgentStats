@@ -446,6 +446,16 @@ public enum NENetworkPolicyConfiguration {
         return policy
     }
 
+    public static func needsDestinationMetadata(policy: GuardPolicySnapshot, address: String?, hostname: String?, port: Int?) -> Bool {
+        guard policy.globalProtectionActive else { return false }
+        return policy.trustedDestinations.contains { rule in
+            guard rule.isEnabled, rule.action == .block,
+                  port == nil || rule.port == nil || rule.port == port else { return false }
+            if address == nil { return true }
+            return (hostname?.isEmpty ?? true) && SocketClassifier.classifyIP(rule.destination) == .unknown
+        }
+    }
+
     public static func blockedDestination(policy: GuardPolicySnapshot, address: String, hostname: String?, port: Int?) -> TrustedDestinationRule? {
         guard policy.globalProtectionActive else { return nil }
         return policy.trustedDestinations.first { $0.action == .block && $0.matches(address: address, hostname: hostname, port: port) }

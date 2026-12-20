@@ -183,7 +183,6 @@ struct AgentGuardWindow: View {
     }
 
     private var protectionSummary: String {
-        let coverage = model.coverageTruth
         let controller = model.extensionController
         let osNote: String
         let networkNote = model.networkDestinationBlockingActive ? "destination blocking active" : "network observation active"
@@ -201,7 +200,6 @@ struct AgentGuardWindow: View {
             }
             if !model.hookEnforcementAvailable { return "Hook enforcement unavailable · \(osNote)" + sessionNote }
             if protectedAgents.isEmpty { return "No ready blocking hooks · \(osNote)" + sessionNote }
-            if coverage.osEnforcementAvailable { return "Hook and system blocking active" }
             let monNote = model.guardPolicy.isMonitoringPaused ? " · passive alerts paused" : ""
             return "Blocking via agent hooks\(monNote) · \(osNote)" + sessionNote
         }

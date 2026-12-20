@@ -3,6 +3,22 @@ import SQLite3
 @testable import AgentStatsCore
 
 final class StageBHistoryStoreTests: XCTestCase {
+    func testUnacknowledgedSpoolSurvivesSizeAndAgePruning() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let pending = root.appendingPathComponent("pending.jsonl")
+        let acknowledged = root.appendingPathComponent("acknowledged.jsonl")
+        for file in [pending, acknowledged] {
+            try Data(repeating: 42, count: 128).write(to: file)
+            try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-72 * 3600)], ofItemAtPath: file.path)
+        }
+        JournalStore.pruneDirectory(root, maxAge: 48 * 3600, maxTotalBytes: 16,
+                                    canRemove: { $0.lastPathComponent == acknowledged.lastPathComponent })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pending.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: acknowledged.path))
+    }
+
     func testCollectorPublishesStartupHistoryAfterJournalRecovery() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -131,9 +147,19 @@ final class StageBHistoryStoreTests: XCTestCase {
         let wm = TokenFileWatermark(filePath: transcriptURL.path, inode: 1, byteOffset: UInt64(claudeLine.utf8.count))
         try db.saveTokenWatermarks([wm])
 
-        db.prune(retentionDays: 30, incidentRetentionDays: 90)
+        try db.prune(retentionDays: 30)
         XCTAssertEqual(db.queryModelInvocations(agent: .claudeCode, sessionID: "s-old").count, 0)
         XCTAssertNotNil(db.loadTokenWatermark(for: transcriptURL.path))
+
+        let ctxPath = root.appendingPathComponent("codex-ctx.jsonl").path
+        let ctxWM = TokenFileWatermark(
+            filePath: ctxPath,
+            inode: 7,
+            byteOffset: 512,
+            codexContext: CodexWatermarkContext(sessionID: "codex-s1", cwd: "/tmp/proj", parentSessionID: "parent-1", turnID: "turn-9", modelName: "gpt-5", modelEffort: "high")
+        )
+        try db.saveTokenWatermarks([ctxWM])
+        XCTAssertEqual(db.loadTokenWatermark(for: ctxPath)?.codexContext, ctxWM.codexContext)
 
         let scanned = ModelTranscriptReader.scanTokenObservationsWithWatermarks(
             in: root,
@@ -682,7 +708,7 @@ final class StageBHistoryStoreTests: XCTestCase {
 
         let store = try HistoryStore(databaseURL: dbURL)
         let backupPath = dbURL.deletingLastPathComponent().appendingPathComponent("history.v2.bak").path
-        XCTAssertTrue(FileManager.default.fileExists(atPath: backupPath))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath), "Verified migration must retire the temporary safety copy")
         XCTAssertEqual(store.query(ActivityHistoryQuery(searchText: "Legacy")).totalMatchingCount, 1)
         XCTAssertEqual(store.queryIncidents().map(\.incidentID), ["inc-legacy-1"])
         XCTAssertEqual(store.querySessions(agent: .claudeCode).map(\.sessionID), ["legacy-sess"])
@@ -702,7 +728,7 @@ final class StageBHistoryStoreTests: XCTestCase {
         sqlite3_finalize(stmt)
     }
 
-    func testChunkedPruning30DayEvents90DayIncidentsAndSessionsIntegrity() throws {
+    func testChunkedPruningUsesSameRetentionForEventsIncidentsAndSessions() throws {
         let tmpRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("agentstats-prune-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpRoot) }
@@ -791,11 +817,14 @@ final class StageBHistoryStoreTests: XCTestCase {
             SessionRecord(sessionID: "sess-95d", agent: .claudeCode, startedAt: old95d, lastActivityAt: old95d)
         ])
 
-        store.prune()
-
-        XCTAssertEqual(store.query(ActivityHistoryQuery()).totalMatchingCount, 150)
+        try store.prune()
+        XCTAssertEqual(store.query(ActivityHistoryQuery()).totalMatchingCount, 2350)
         XCTAssertEqual(store.queryIncidents().map(\.incidentID), ["inc-35d"])
         XCTAssertEqual(store.querySessions().map(\.sessionID), ["sess-35d"])
+        try store.prune(retentionDays: 30)
+        XCTAssertEqual(store.query(ActivityHistoryQuery()).totalMatchingCount, 150)
+        XCTAssertTrue(store.queryIncidents().isEmpty)
+        XCTAssertTrue(store.querySessions().isEmpty)
         XCTAssertTrue(store.verifySearchIntegrity())
     }
 
@@ -826,7 +855,7 @@ final class StageBHistoryStoreTests: XCTestCase {
         try store.upsertBatch((2...501).map { item($0, at: expired, summary: String(repeating: "expired command \($0) ", count: 200)) })
         XCTAssertGreaterThan(try pageBytes(), cap)
 
-        store.prune(retentionDays: 30, maxDatabaseBytes: cap)
+        try store.prune(retentionDays: 30, maxDatabaseBytes: cap)
 
         XCTAssertEqual(Set(store.query(ActivityHistoryQuery(limit: 10)).items.map(\.id)), ["prune-0", "prune-1"])
         XCTAssertLessThanOrEqual(try pageBytes(), cap)
@@ -952,9 +981,16 @@ final class StageBHistoryStoreTests: XCTestCase {
         XCTAssertEqual(sqlite3_exec(rawDB, partialSQL, nil, nil, nil), SQLITE_OK)
         sqlite3_close(rawDB)
 
-        let store = try HistoryStore(databaseURL: dbURL)
-        // Must preserve pre-existing clean backup rather than overwriting it on recovery restart
+        XCTAssertEqual(sqlite3_open(dbURL.path, &rawDB), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(rawDB, "CREATE TRIGGER fail_migration BEFORE INSERT ON schema_meta WHEN NEW.key = 'fts_external_v3' BEGIN SELECT RAISE(ABORT, 'migration fault'); END;", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(rawDB)
+        XCTAssertThrowsError(try HistoryStore(databaseURL: dbURL))
         XCTAssertEqual(try Data(contentsOf: bakURL), sentinelData)
+        XCTAssertEqual(sqlite3_open(dbURL.path, &rawDB), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(rawDB, "DROP TRIGGER fail_migration;", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(rawDB)
+        let store = try HistoryStore(databaseURL: dbURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: bakURL.path), "Temporary migration copy must be removed after verified recovery")
         XCTAssertEqual(store.query(ActivityHistoryQuery(searchText: "recoveryToken")).totalMatchingCount, 1)
         XCTAssertEqual(store.querySessions(agent: .codex).map(\.sessionID), ["sess-crash"])
         XCTAssertTrue(store.verifySearchIntegrity())

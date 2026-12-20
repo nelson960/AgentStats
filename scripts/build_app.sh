@@ -132,12 +132,25 @@ verify_profile() {
     echo "Error: Profile $(basename "$profile_path") has com.apple.application-identifier='$actual_app_id', expected '$expected_app_id'." >&2
     return 1
   fi
-  if [ -n "$required_key" ]; then
-    if ! /usr/libexec/PlistBuddy -c "Print :Entitlements:$required_key" "$decoded" >/dev/null 2>&1; then
-      echo "Error: Profile $(basename "$profile_path") is missing required entitlement '$required_key'." >&2
-      return 1
-    fi
-  fi
+  /usr/bin/python3 - "$decoded" "$required_key" "$SIGNING_MODE" <<'PYPROFILE'
+import datetime
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as f:
+    profile = plistlib.load(f)
+entitlements = profile.get("Entitlements", {})
+expiry = profile.get("ExpirationDate")
+if not isinstance(expiry, datetime.datetime) or expiry.replace(tzinfo=datetime.timezone.utc) <= datetime.datetime.now(datetime.timezone.utc):
+    sys.exit("Error: provisioning profile is expired or has no expiration date.")
+key, mode = sys.argv[2:4]
+if key == "com.apple.developer.networking.networkextension":
+    required = "content-filter-provider-systemextension" if mode == "developer-id" else "content-filter-provider"
+    if required not in entitlements.get(key, []):
+        sys.exit(f"Error: provisioning profile does not authorize {required}.")
+elif key and entitlements.get(key) is not True:
+    sys.exit(f"Error: provisioning profile does not grant {key}.")
+PYPROFILE
 }
 
 package_and_sign_system_extension() {

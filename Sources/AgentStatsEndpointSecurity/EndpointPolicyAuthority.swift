@@ -18,7 +18,7 @@ final class EndpointPolicyAuthority: @unchecked Sendable {
         return GuardPolicyStore(rootDirectory: directory)
     }
 
-    private func homeDirectory(for uid: uid_t) throws -> URL {
+    func homeDirectory(for uid: uid_t) throws -> URL {
         var entry = passwd()
         var found: UnsafeMutablePointer<passwd>?
         var buffer = [CChar](repeating: 0, count: 32_768)

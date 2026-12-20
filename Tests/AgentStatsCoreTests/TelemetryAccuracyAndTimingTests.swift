@@ -113,7 +113,7 @@ final class TelemetryAccuracyAndTimingTests: XCTestCase {
             pid: 18666,
             parentPID: 18566,
             name: "SkyComputerUseService",
-            executablePath: "/Users/nelson/.codex/computer-use/Codex Computer Use.app/Contents/MacOS/SkyComputerUseService"
+            executablePath: "/Users/developer/.codex/computer-use/Codex Computer Use.app/Contents/MacOS/SkyComputerUseService"
         )
         XCTAssertEqual(ProcessMonitor.classifyAgent(aperitif), .codex)
         XCTAssertEqual(ProcessMonitor.classifyAgent(computerUse), .codex)
@@ -360,13 +360,13 @@ final class TelemetryAccuracyAndTimingTests: XCTestCase {
                 pid: 11800,
                 parentPID: 11652,
                 name: "SkyComputerUseService",
-                executablePath: "/Users/nelson/.codex/computer-use/Codex Computer Use.app/Contents/MacOS/SkyComputerUseService"
+                executablePath: "/Users/developer/.codex/computer-use/Codex Computer Use.app/Contents/MacOS/SkyComputerUseService"
             ),
             RawProcessRecord(
                 pid: 11893,
                 parentPID: 11652,
                 name: "node",
-                executablePath: "/Users/nelson/Library/Application Support/Codex/artifact-sessions/runtime-generations/gen1/runtime/bin/node"
+                executablePath: "/Users/developer/Library/Application Support/Codex/artifact-sessions/runtime-generations/gen1/runtime/bin/node"
             ),
             RawProcessRecord(
                 pid: 11902,

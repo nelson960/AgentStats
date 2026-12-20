@@ -78,26 +78,37 @@ public final class ExceptionStore: @unchecked Sendable {
         }) ?? []
     }
 
-    public func revoke(id: String) {
-        remove(id: id)
+    public func revoke(id: String) throws {
+        try remove(id: id)
     }
 
-    public func remove(id: String) {
-        guard Self.isValidIdentifier(id) else { return }
-        try? withCrossProcessLock {
+    public func remove(id: String) throws {
+        guard Self.isValidIdentifier(id) else {
+            throw CocoaError(.fileNoSuchFile, userInfo: [NSLocalizedDescriptionKey: "Invalid exception identifier."])
+        }
+        try withCrossProcessLock {
             let fileURL = exceptionsDirectory.appendingPathComponent("\(id).json")
-            try? FileManager.default.removeItem(at: fileURL)
+            guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+            try FileManager.default.removeItem(at: fileURL)
         }
     }
 
-    public func invalidateSession(sessionID: String, agent: AgentKind? = nil) {
+    public func invalidateSession(sessionID: String, agent: AgentKind? = nil) throws {
         guard !sessionID.isEmpty else { return }
-        try? withCrossProcessLock {
+        try withCrossProcessLock {
             let active = pruneAndLoadLocked(now: Date())
+            var firstError: Error?
             for record in active where record.sessionID == sessionID && (agent == nil || record.agent == agent) {
                 let fileURL = exceptionsDirectory.appendingPathComponent("\(record.exceptionID).json")
-                try? FileManager.default.removeItem(at: fileURL)
+                if FileManager.default.fileExists(atPath: fileURL.path) {
+                    do {
+                        try FileManager.default.removeItem(at: fileURL)
+                    } catch {
+                        firstError = firstError ?? error
+                    }
+                }
             }
+            if let firstError { throw firstError }
         }
     }
 

@@ -380,7 +380,11 @@ public final class ActivityPreferences: ObservableObject, @unchecked Sendable {
         self.maxPopupHeight = storedHeight >= 460 ? min(1040, storedHeight) : 760
 
         let storedRetention = defaults.integer(forKey: Keys.detailedRetentionDays)
-        self.detailedRetentionDays = storedRetention >= 30 ? storedRetention : 30
+        let normalizedRetention = storedRetention == 30 ? 30 : HistoryStore.defaultDetailedRetentionDays
+        self.detailedRetentionDays = normalizedRetention
+        if storedRetention != normalizedRetention {
+            defaults.set(normalizedRetention, forKey: Keys.detailedRetentionDays)
+        }
 
         let storedAppearance = defaults.string(forKey: Keys.appearance) ?? ""
         self.appearance = AppAppearance(rawValue: storedAppearance) ?? .system

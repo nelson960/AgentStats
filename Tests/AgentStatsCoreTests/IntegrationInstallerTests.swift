@@ -195,12 +195,23 @@ final class IntegrationInstallerTests: XCTestCase {
         XCTAssertEqual(installer.status(for: .codex), .installed)
         XCTAssertEqual(installer.status(for: .antigravity), .notInstalled)
 
-        // Codex config.toml checks: disabled feature flag, missing trust hash, and trusted state
+        // Codex config.toml checks: disabled feature flag (legacy + current), missing/non-pre-tool trust hash, and trusted pre_tool_use state
         let codexConfig = tmpRoot.appendingPathComponent(".codex/config.toml")
         try "[features]\ncodex_hooks = false\n".write(to: codexConfig, atomically: true, encoding: .utf8)
         XCTAssertEqual(installer.codexHookReadiness(), .featureDisabledInCodex)
 
+        try "[features]\nhooks = false\n".write(to: codexConfig, atomically: true, encoding: .utf8)
+        XCTAssertEqual(installer.codexHookReadiness(), .featureDisabledInCodex)
+
         try "[features]\njs_repl = false\n".write(to: codexConfig, atomically: true, encoding: .utf8)
+        XCTAssertEqual(installer.codexHookReadiness(), .needsTrustApproval)
+
+        // PostToolUse trust alone does not establish PreToolUse blocking readiness.
+        let postOnlyToml = """
+        [hooks.state."\(tmpRoot.path)/.codex/hooks.json:post_tool_use:0:0"]
+        trusted_hash = "sha256:abc"
+        """
+        try postOnlyToml.write(to: codexConfig, atomically: true, encoding: .utf8)
         XCTAssertEqual(installer.codexHookReadiness(), .needsTrustApproval)
 
         let trustedToml = """

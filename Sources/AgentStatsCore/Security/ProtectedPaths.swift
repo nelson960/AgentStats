@@ -74,47 +74,60 @@ public enum ProtectedPaths {
         canonicalPath: String,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> Bool {
-        let trimmed = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
+        preparePattern(rawPattern, homeDirectory: homeDirectory)?.matches(canonicalPath) ?? false
+    }
 
-        // Directory subtree prefix patterns: "~/.ssh/**" or "/Library/LaunchAgents/**" or "**/foo/**"
+    public struct PreparedPattern: Sendable {
+        fileprivate let matcher: @Sendable (String) -> Bool
+        public func matches(_ path: String) -> Bool { matcher(path) }
+    }
+
+    /// Compile path and glob matching outside high-volume Endpoint Security callbacks.
+    public static func preparePattern(
+        _ rawPattern: String,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> PreparedPattern? {
+        let trimmed = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
         if trimmed.hasSuffix("/**") && !trimmed.hasPrefix("**/") {
-            let prefixRaw = String(trimmed.dropLast(3))
-            let canonicalPrefix = canonicalize(prefixRaw, homeDirectory: homeDirectory)
-            return canonicalPath == canonicalPrefix || canonicalPath.hasPrefix(canonicalPrefix + "/")
+            let prefix = canonicalize(String(trimmed.dropLast(3)), homeDirectory: homeDirectory)
+            return PreparedPattern { $0 == prefix || $0.hasPrefix(prefix + "/") }
         }
 
         if trimmed.hasPrefix("**/") {
             let subPattern = String(trimmed.dropFirst(3))
             if subPattern.hasSuffix("/**") {
                 let inner = String(subPattern.dropLast(3))
-                return canonicalPath.contains("/" + inner + "/") || canonicalPath.hasSuffix("/" + inner)
+                return PreparedPattern { $0.contains("/" + inner + "/") || $0.hasSuffix("/" + inner) }
             }
             if subPattern.contains("/") {
-                let regex = wildcardRegex(for: "*/" + subPattern)
-                return matchesRegex(regex, value: canonicalPath)
+                return regexPattern(wildcardRegex(for: "**/" + subPattern), filenameOnly: false)
             }
-            let filename = URL(fileURLWithPath: canonicalPath).lastPathComponent
-            let regex = wildcardRegex(for: subPattern)
-            return matchesRegex(regex, value: filename)
+            return regexPattern(wildcardRegex(for: subPattern), filenameOnly: true)
         }
 
         if trimmed.hasPrefix("~/") || trimmed.hasPrefix("/") {
             let expanded = expandTilde(trimmed, homeDirectory: homeDirectory)
-            let parentDir = canonicalize(
-                URL(fileURLWithPath: expanded).deletingLastPathComponent().path,
-                homeDirectory: homeDirectory
-            )
+            let parentDir = canonicalize(URL(fileURLWithPath: expanded).deletingLastPathComponent().path, homeDirectory: homeDirectory)
             let tail = URL(fileURLWithPath: expanded).lastPathComponent
-            let resolvedPattern = parentDir == "/" ? "/\(tail)" : "\(parentDir)/\(tail)"
-            if !resolvedPattern.contains("*") && !resolvedPattern.contains("?") {
-                return canonicalPath == canonicalize(expanded, homeDirectory: homeDirectory)
+            let resolved = parentDir == "/" ? "/\(tail)" : "\(parentDir)/\(tail)"
+            if !resolved.contains("*") && !resolved.contains("?") {
+                let canonical = canonicalize(expanded, homeDirectory: homeDirectory)
+                return PreparedPattern { $0 == canonical }
             }
-            return matchesRegex(wildcardRegex(for: resolvedPattern), value: canonicalPath)
+            return regexPattern(wildcardRegex(for: resolved), filenameOnly: false)
         }
+        return regexPattern(wildcardRegex(for: trimmed), filenameOnly: true)
+    }
 
-        let filename = URL(fileURLWithPath: canonicalPath).lastPathComponent
-        return matchesRegex(wildcardRegex(for: trimmed), value: filename)
+    private static func regexPattern(_ pattern: String, filenameOnly: Bool) -> PreparedPattern? {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        return PreparedPattern { path in
+            let value = filenameOnly ? URL(fileURLWithPath: path).lastPathComponent : path
+            let range = NSRange(value.startIndex..<value.endIndex, in: value)
+            return regex.firstMatch(in: value, range: range) != nil
+        }
     }
 
     private static func resolveNearestExistingAncestor(_ path: String) -> String {
@@ -164,11 +177,4 @@ public enum ProtectedPaths {
         return regex
     }
 
-    private static func matchesRegex(_ pattern: String, value: String) -> Bool {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
-            return false
-        }
-        let range = NSRange(value.startIndex..<value.endIndex, in: value)
-        return regex.firstMatch(in: value, options: [], range: range) != nil
-    }
 }

@@ -559,6 +559,8 @@ final class VerificationAmendmentsTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmpRoot) }
 
         try SecureStorage.ensureUserOnlyDirectory(spoolDir)
+        let lease = try AppLivenessLease.acquire(rootDirectory: tmpRoot)
+        defer { lease.release() }
         let eventStore = EventStore()
         let historyStore = try HistoryStore(databaseURL: dbURL)
         let journalStore = JournalStore(directoryURL: journalDir)

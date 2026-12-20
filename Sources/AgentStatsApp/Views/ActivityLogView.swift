@@ -8,7 +8,7 @@ enum InspectorTimeRange: String, CaseIterable, Identifiable, Sendable {
     case last24Hours = "Last 24h"
     case last7Days = "Last 7 days"
     case last30Days = "Last 30 days"
-    case last90Days = "Last 90 days"
+    case last60Days = "Last 60 days"
 
     var id: String { rawValue }
 
@@ -25,8 +25,8 @@ enum InspectorTimeRange: String, CaseIterable, Identifiable, Sendable {
             return now.addingTimeInterval(-7 * 86_400)
         case .last30Days:
             return now.addingTimeInterval(-30 * 86_400)
-        case .last90Days:
-            return now.addingTimeInterval(-90 * 86_400)
+        case .last60Days:
+            return now.addingTimeInterval(-60 * 86_400)
         }
     }
 }
@@ -708,7 +708,7 @@ struct ActivityLogView: View {
             return
         }
         filters = ActivityFilters(agent: item.agent, session: item.sessionID)
-        if item.timestamp < filters.timeRange.startDate { filters.timeRange = .last90Days }
+        if item.timestamp < filters.timeRange.startDate { filters.timeRange = .last60Days }
         selectedID = item.id
         reload()
     }
@@ -723,7 +723,7 @@ struct ActivityLogView: View {
 
     private func inspectSession(_ link: GuardSessionLink) {
         filters = ActivityFilters(agent: link.agent, session: link.sessionID)
-        filters.timeRange = .last90Days
+        filters.timeRange = .last60Days
         selectedID = link.eventID
         if link.eventID != nil {
             reload()

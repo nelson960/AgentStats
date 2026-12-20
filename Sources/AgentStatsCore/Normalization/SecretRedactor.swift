@@ -32,6 +32,33 @@ public enum SecretRedactor {
         }
     }()
 
+    private static let sensitiveCommandPatterns: [(regex: NSRegularExpression, replacement: String)] = {
+        let specs: [(String, String)] = [
+            (#"(?i)\bkeystroke\s+("[^"]*"|'[^']*')"#, "keystroke [REDACTED]"),
+            (#"(?i)\bkeystroke\s+([^\s;|&]+)"#, "keystroke [REDACTED]"),
+            (#"(?i)\bset\s+the\s+clipboard\s+to\s+("[^"]*"|'[^']*'|\S+)"#, "set the clipboard to [REDACTED]"),
+            (#"(?i)\b(?:printf|echo)\b[^|;&\n]*\|\s*(pbcopy|wl-copy|xclip|xsel)\b"#, "[REDACTED] | $1"),
+            (#"(?i)(?:^|[;&]\s*)(pbcopy|wl-copy|xclip|xsel)\b(?![^\n;|&]*\s-o\b)[^\n;|&]*"#, "$1 [REDACTED]"),
+            (#"(?i)(--?(?:text|type-text|clipboard)\s+|--?(?:text|type-text|clipboard)=)("[^"]*"|'[^']*'|\S+)"#, "$1[REDACTED]")
+        ]
+        return specs.compactMap { pattern, replacement in
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+                return nil
+            }
+            return (regex, replacement)
+        }
+    }()
+
+    /// Removes sensitive clipboard payloads and simulated keystroke / typed text before redaction or storage.
+    public static func sanitizeSensitiveCommand(_ command: String) -> String {
+        var sanitized = command
+        for (regex, replacement) in sensitiveCommandPatterns {
+            let range = NSRange(sanitized.startIndex..., in: sanitized)
+            sanitized = regex.stringByReplacingMatches(in: sanitized, options: [], range: range, withTemplate: replacement)
+        }
+        return sanitized
+    }
+
     public static func redact(_ input: String, maxLength: Int = 160) -> String {
         let collapsed = input
             .replacingOccurrences(of: "\r\n", with: " ")

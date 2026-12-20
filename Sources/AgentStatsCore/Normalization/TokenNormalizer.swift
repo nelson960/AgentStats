@@ -128,7 +128,6 @@ public struct ParsedTokenObservation: Equatable, Sendable {
     public let turnID: String?
     public let turnStartedAt: Date?
     public let invocationID: String
-    public let dedupKey: String
     public let modelName: String?
     public let provider: String?
     public let reasoningEffort: String?
@@ -151,7 +150,6 @@ public struct ParsedTokenObservation: Equatable, Sendable {
         turnID: String? = nil,
         turnStartedAt: Date? = nil,
         invocationID: String,
-        dedupKey: String? = nil,
         modelName: String? = nil,
         provider: String? = nil,
         reasoningEffort: String? = nil,
@@ -173,7 +171,6 @@ public struct ParsedTokenObservation: Equatable, Sendable {
         self.turnID = turnID
         self.turnStartedAt = turnStartedAt
         self.invocationID = invocationID
-        self.dedupKey = dedupKey ?? "\(agent.rawValue)|\(sessionID)|\(invocationID)"
         self.modelName = modelName
         self.provider = provider
         self.reasoningEffort = reasoningEffort
@@ -270,7 +267,6 @@ public enum TokenNormalizer {
             turnID: watermark.activeTurnID,
             turnStartedAt: watermark.activeTurnStartedAt,
             invocationID: resolvedInvID,
-            dedupKey: "cl|\(sessionID)|\(requestRef ?? "")|\(messageID ?? resolvedInvID)",
             modelName: modelName,
             provider: "anthropic",
             reasoningEffort: effort,
@@ -417,7 +413,6 @@ public enum TokenNormalizer {
 
         let invID = context.turnID.map { "\($0)-\(delta.totalTokens)-\(Int64((timestamp.timeIntervalSince1970 * 1000).rounded()))" }
             ?? "cx-tok-\(Int64((timestamp.timeIntervalSince1970 * 1000).rounded()))"
-        let dedup = "cx|\(context.sessionID)|\(Int64((timestamp.timeIntervalSince1970 * 1000).rounded()))|\(currTotal?.totalTokens ?? delta.totalTokens)"
         let scope: TokenAttributionScope = switch toolCallCountInTurn {
         case 0: .conversationTurn
         case 1: .singleTool
@@ -444,7 +439,6 @@ public enum TokenNormalizer {
             workspacePath: AdapterHelpers.normalizePath(context.cwd),
             turnID: context.turnID,
             invocationID: invID,
-            dedupKey: dedup,
             modelName: context.turnModel?.name,
             provider: context.modelProvider ?? "openai",
             reasoningEffort: context.turnModel?.effort,
@@ -531,7 +525,6 @@ public enum TokenNormalizer {
             turnID: watermark.activeTurnID,
             turnStartedAt: watermark.activeTurnStartedAt,
             invocationID: invID,
-            dedupKey: "ag|\(conversationID)|\(invID)",
             modelName: modelName,
             provider: "google",
             startedAt: resolvedStart,

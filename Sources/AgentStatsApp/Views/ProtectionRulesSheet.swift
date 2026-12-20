@@ -19,7 +19,7 @@ struct ProtectionRulesSheet: View {
     @State private var draftRuleDescription = ""
     @State private var draftRulePathPattern = ""
     @State private var draftRuleAction: RuleAction = .block
-    @State private var draftRuleAgent: AgentKind?
+    @State private var draftRuleAgents: [AgentKind]?
     @State private var draftRuleWorkspace = ""
     @State private var draftRuleSession = ""
     @State private var draftRuleOperations: Set<RuleOperation> = [.read, .write, .delete, .execute]
@@ -114,7 +114,7 @@ struct ProtectionRulesSheet: View {
                         draftRuleDescription = ""
                         draftRulePathPattern = ""
                         draftRuleAction = .block
-                        draftRuleAgent = nil
+                        draftRuleAgents = nil
                         draftRuleWorkspace = ""
                         draftRuleSession = ""
                         draftRuleOperations = [.read, .write, .delete, .execute]
@@ -172,7 +172,7 @@ struct ProtectionRulesSheet: View {
                                         draftRuleDescription = rule.description
                                         draftRulePathPattern = rule.pathPatterns.joined(separator: ", ")
                                         draftRuleAction = rule.action
-                                        draftRuleAgent = rule.scopedAgents?.first
+                                        draftRuleAgents = rule.scopedAgents
                                         draftRuleWorkspace = rule.scopedWorkspacePaths?.joined(separator: ", ") ?? ""
                                         draftRuleSession = rule.scopedSessionID ?? ""
                                         draftRuleOperations = Set(rule.operations)
@@ -298,15 +298,16 @@ struct ProtectionRulesSheet: View {
                         Text(action.displayName).tag(action)
                     }
                 }
-                Picker("Agent scope", selection: $draftRuleAgent) {
-                    Text("All agents").tag(AgentKind?.none)
-                    ForEach([AgentKind.claudeCode, .codex, .antigravity].filter {
-                        !model.preferences.disabledHookAgents.contains($0)
-                    }) { ag in
-                        Text(ag.displayName).tag(Optional(ag))
+                Picker("Agent scope", selection: $draftRuleAgents) {
+                    Text("All agents").tag([AgentKind]?.none)
+                    if let scoped = editingRuleID.flatMap({ model.guardPolicy.rule(withID: $0)?.scopedAgents }), scoped.count > 1 {
+                        Text(scoped.map(\.displayName).joined(separator: ", ")).tag(Optional(scoped))
+                    }
+                    ForEach([AgentKind.claudeCode, .codex, .antigravity]) { ag in
+                        Text(ag.displayName).tag(Optional([ag]))
                     }
                 }
-                TextField("Optional workspace scope (/path/to/repo)", text: $draftRuleWorkspace)
+                TextField("Optional workspace paths (comma separated)", text: $draftRuleWorkspace)
                     .textFieldStyle(.roundedBorder)
                 TextField("Optional session ID scope", text: $draftRuleSession)
                     .textFieldStyle(.roundedBorder)
@@ -319,7 +320,10 @@ struct ProtectionRulesSheet: View {
                             .split(separator: ",")
                             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                             .filter { !$0.isEmpty }
-                        let cleanWS = draftRuleWorkspace.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let originalWorkspaces = editingRuleID.flatMap { model.guardPolicy.rule(withID: $0)?.scopedWorkspacePaths }
+                        let workspaces = draftRuleWorkspace == originalWorkspaces?.joined(separator: ", ")
+                            ? originalWorkspaces ?? []
+                            : draftRuleWorkspace.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                         let cleanSess = draftRuleSession.trimmingCharacters(in: .whitespacesAndNewlines)
                         let ruleID = editingRuleID ?? "custom-\(UUID().uuidString.prefix(8).lowercased())"
                         let rule = GuardRule(
@@ -334,8 +338,8 @@ struct ProtectionRulesSheet: View {
                             bypassesWorkspaceTrust: true,
                             nonWaivable: false,
                             isCustom: true,
-                            scopedAgents: draftRuleAgent.map { [$0] },
-                            scopedWorkspacePaths: cleanWS.isEmpty ? nil : [cleanWS],
+                            scopedAgents: draftRuleAgents,
+                            scopedWorkspacePaths: workspaces.isEmpty ? nil : workspaces,
                             scopedSessionID: cleanSess.isEmpty ? nil : cleanSess,
                             operations: Array(draftRuleOperations),
                             pathPatterns: patterns
@@ -504,7 +508,7 @@ struct ProtectionRulesSheet: View {
                 ForEach(model.activeExceptions) { exc in
                     let scope = exc.oneTimeUse ? "One-time" : "Session"
                     let agent = exc.agent?.displayName ?? "Any agent"
-                    let expiry = FormatHelpers.relativeTime(from: model.nowTick, to: exc.expiresAt)
+                    let expiry = RelativeDateTimeFormatter().localizedString(for: exc.expiresAt, relativeTo: model.nowTick)
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(exc.resourcePath)

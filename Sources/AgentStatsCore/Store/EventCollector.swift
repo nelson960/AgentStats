@@ -11,12 +11,14 @@ public final class EventCollector: @unchecked Sendable {
     public let correlator: ActivityCorrelator?
     private let spoolDirectory: URL
     private let codexSessionsRoot: URL
-    private let retentionDays: Int
+    private let retentionLock = NSLock()
+    private var configuredRetentionDays: Int
+    private var retentionDays: Int { retentionLock.withLock { configuredRetentionDays } }
+    private var lastMaintenanceAt = Date.distantPast
     private let onBatchIngested: @Sendable () -> Void
     private let onSecurityIncidents: (@Sendable ([SecurityIncident], Bool) -> Void)?
     private let onHistoryChanged: (@Sendable () -> Void)?
     private let onPersistenceError: (@Sendable (String) -> Void)?
-    private let onBackupError: (@Sendable (String?) -> Void)?
 
     private struct SpoolCheckpoint: Sendable {
         let filePath: String
@@ -37,12 +39,20 @@ public final class EventCollector: @unchecked Sendable {
         case reconcileSessions(Set<AgentKind>, Set<String>?)
         case osObservations(ESObservationBatch?, NEFlowBatch?, [AgentKind: AgentProcessSnapshot], [OSAudioObservation], (@Sendable (Bool) -> Void)?)
         case wakePrune
+        case maintenance
     }
     private let inbox: AsyncStream<Work>.Continuation
     private let ingestCapacity = DispatchSemaphore(value: 8)
     private var worker: Task<Void, Never>?
     // The session log and hook spool may deliver the same call in either order.
     private var pendingPatchDetails: [String: HookEnvelope] = [:]
+
+    private struct PendingObservationCommit {
+        let result: OSCorrelationOutput
+        let sessions: [SessionRecord]
+        let cursors: [OSObservationStream: OSObservationCursor]
+    }
+    private var pendingObservationCommit: PendingObservationCommit?
     private var lastPersistedSessions: [String: SessionRecord] = [:]
     public let osCorrelator = OSObservationCorrelator()
 
@@ -54,9 +64,12 @@ public final class EventCollector: @unchecked Sendable {
     private var memoryTokenWatermarks: [String: TokenFileWatermark] = [:]
     private let codexContextLock = NSLock()
     private let watcherLock = NSLock()
+    private var failedSpoolFiles: Set<String> = []
     private var codexSessionMonitoringEnabled: Bool
+    private var monitoringPaused = false
     private var disabledAgents: Set<AgentKind> = []
     private var currentDayKey: String = ""
+    private var isStopping = false
     private var midnightTimer: DispatchSourceTimer?
     private let codexAdapter = CodexAdapter()
     private let decoder: JSONDecoder = {
@@ -79,8 +92,7 @@ public final class EventCollector: @unchecked Sendable {
         onBatchIngested: @escaping @Sendable () -> Void,
         onSecurityIncidents: (@Sendable ([SecurityIncident], Bool) -> Void)? = nil,
         onHistoryChanged: (@Sendable () -> Void)? = nil,
-        onPersistenceError: (@Sendable (String) -> Void)? = nil,
-        onBackupError: (@Sendable (String?) -> Void)? = nil
+        onPersistenceError: (@Sendable (String) -> Void)? = nil
     ) {
         self.eventStore = eventStore
         self.sessionAggregator = sessionAggregator
@@ -91,12 +103,11 @@ public final class EventCollector: @unchecked Sendable {
         self.spoolDirectory = spoolDirectory
         self.codexSessionsRoot = codexSessionsRoot
         self.codexSessionMonitoringEnabled = codexSessionMonitoringEnabled
-        self.retentionDays = max(1, retentionDays)
+        self.configuredRetentionDays = max(1, retentionDays)
         self.onBatchIngested = onBatchIngested
         self.onSecurityIncidents = onSecurityIncidents
         self.onHistoryChanged = onHistoryChanged
         self.onPersistenceError = onPersistenceError
-        self.onBackupError = onBackupError
         let (stream, inbox) = AsyncStream.makeStream(of: Work.self)
         self.inbox = inbox
         self.worker = Task(priority: .utility) { [weak self] in
@@ -111,6 +122,18 @@ public final class EventCollector: @unchecked Sendable {
         watcherLock.lock()
         let changed = (codexSessionMonitoringEnabled != enabled)
         codexSessionMonitoringEnabled = enabled
+        let hasStarted = !currentDayKey.isEmpty
+        watcherLock.unlock()
+
+        if changed && hasStarted {
+            attachTodayWatchers()
+        }
+    }
+
+    public func setMonitoringPaused(_ paused: Bool) {
+        watcherLock.lock()
+        let changed = (monitoringPaused != paused)
+        monitoringPaused = paused
         let hasStarted = !currentDayKey.isEmpty
         watcherLock.unlock()
 
@@ -136,6 +159,7 @@ public final class EventCollector: @unchecked Sendable {
     }
 
     public func start(onHistoryReady: @escaping @Sendable () -> Void = {}) {
+        watcherLock.withLock { isStopping = false }
         collectorStartedAt = Date()
         inbox.yield(.startup(onHistoryReady))
         attachTodayWatchers()
@@ -202,13 +226,24 @@ public final class EventCollector: @unchecked Sendable {
     public func stop() {
         midnightTimer?.cancel()
         midnightTimer = nil
-        watcherLock.lock()
-        spoolTailer?.stop()
-        spoolTailer = nil
-        codexMonitor?.stop()
-        codexMonitor = nil
-        currentDayKey = ""
-        watcherLock.unlock()
+        let (tailer, monitor): (JSONLTailer?, DirectoryJSONLMonitor?) = watcherLock.withLock {
+            isStopping = true
+            currentDayKey = ""
+            let t = spoolTailer
+            let m = codexMonitor
+            spoolTailer = nil
+            codexMonitor = nil
+            return (t, m)
+        }
+        // Stop watchers outside watcherLock so tailer queues waiting on submitBatch / worker
+        // cannot AB-BA deadlock with EventCollector.worker acquiring watcherLock.
+        tailer?.stop()
+        monitor?.stop()
+    }
+
+    public func setRetentionDays(_ days: Int) {
+        retentionLock.withLock { configuredRetentionDays = max(1, days) }
+        inbox.yield(.wakePrune)
     }
 
     public func handleSystemWake() {
@@ -217,15 +252,26 @@ public final class EventCollector: @unchecked Sendable {
     }
 
     private func attachTodayWatchers() {
+        var tailersToStop: [JSONLTailer] = []
+        var monitorsToStop: [DirectoryJSONLMonitor] = []
+        defer {
+            // Stop replaced watchers outside watcherLock to avoid AB-BA deadlocks during rollover or toggle.
+            for tailer in tailersToStop { tailer.stop() }
+            for monitor in monitorsToStop { monitor.stop() }
+        }
+
         watcherLock.lock()
         defer { watcherLock.unlock() }
+        guard !isStopping else { return }
 
         let now = Date()
         let dayKey = SpoolPaths.dayKey(for: now)
         if dayKey != currentDayKey {
             currentDayKey = dayKey
 
-            spoolTailer?.stop()
+            if let existing = spoolTailer {
+                tailersToStop.append(existing)
+            }
             let spoolFile = SpoolPaths.spoolFileURL(for: now, in: spoolDirectory)
             let savedCheckpoint = historyStore?.checkpoint(for: spoolFile.path)
             let tailer = JSONLTailer(
@@ -242,12 +288,17 @@ public final class EventCollector: @unchecked Sendable {
             spoolTailer = tailer
             tailer.start()
 
-            codexMonitor?.stop()
+            if let existingMonitor = codexMonitor {
+                monitorsToStop.append(existingMonitor)
+            }
             codexMonitor = nil
-            codexContextLock.withLock { codexContextsByFile.removeAll() }
+            codexContextLock.withLock {
+                codexContextsByFile.removeAll()
+                codexTokenWatermarks.removeAll()
+            }
         }
 
-        if codexSessionMonitoringEnabled && !disabledAgents.contains(.codex) {
+        if codexSessionMonitoringEnabled && !monitoringPaused && !disabledAgents.contains(.codex) {
             if codexMonitor == nil {
                 let parts = dayKey.split(separator: "-")
                 if parts.count == 3 {
@@ -269,11 +320,14 @@ public final class EventCollector: @unchecked Sendable {
                 }
             }
         } else {
-            codexMonitor?.stop()
+            if let existingMonitor = codexMonitor {
+                monitorsToStop.append(existingMonitor)
+            }
             codexMonitor = nil
-            codexContextLock.lock()
-            codexContextsByFile.removeAll()
-            codexContextLock.unlock()
+            codexContextLock.withLock {
+                codexContextsByFile.removeAll()
+                codexTokenWatermarks.removeAll()
+            }
         }
     }
 
@@ -282,6 +336,7 @@ public final class EventCollector: @unchecked Sendable {
         timer.schedule(deadline: .now() + 60, repeating: 60)
         timer.setEventHandler { [weak self] in
             self?.attachTodayWatchers()
+            self?.inbox.yield(.maintenance)
         }
         midnightTimer = timer
         timer.resume()
@@ -306,6 +361,7 @@ public final class EventCollector: @unchecked Sendable {
     }
 
     private func handleCodexSessionLines(fileURL: URL, lines: [String], archived: Bool, dayStart: Date) {
+        guard !watcherLock.withLock({ monitoringPaused }) else { return }
         let sessionHint = AdapterHelpers.canonicalCodexFallbackSessionID(
             fromFilename: fileURL.deletingPathExtension().lastPathComponent
         )
@@ -363,7 +419,13 @@ public final class EventCollector: @unchecked Sendable {
 
     private func submitBatch(envelopes: [HookEnvelope], parseErrors: Int, checkpoint: SpoolCheckpoint? = nil) {
         guard !envelopes.isEmpty || parseErrors > 0 || checkpoint != nil else { return }
-        ingestCapacity.wait()
+        while ingestCapacity.wait(timeout: .now() + .milliseconds(50)) == .timedOut {
+            if watcherLock.withLock({ isStopping }) { return }
+        }
+        if watcherLock.withLock({ isStopping }) {
+            ingestCapacity.signal()
+            return
+        }
         if case .terminated = inbox.yield(.ingest(envelopes, parseErrors, checkpoint)) {
             ingestCapacity.signal()
         }
@@ -390,7 +452,8 @@ public final class EventCollector: @unchecked Sendable {
                     if historyStore.query(ActivityHistoryQuery(limit: 1)).totalMatchingCount == 0 {
                         try await rebuildHistoryIndex()
                     }
-                    runVerifiedBackupIfDue()
+                    do { try historyStore.removeLegacyHistoryBackups() }
+                    catch { onPersistenceError?(error.localizedDescription) }
                     let recentInvs = historyStore.queryModelInvocations(limit: 64)
                     let savedSessions = historyStore.querySessions(limit: 200)
                     let totals = historyStore.queryUntruncatedTokenTotals(now: Date())
@@ -458,35 +521,46 @@ public final class EventCollector: @unchecked Sendable {
                 }
             case .ingest(let envelopes, let errors, let checkpoint):
                 defer { ingestCapacity.signal() }
-                let disabled = watcherLock.withLock { disabledAgents }
-                let filteredEnvelopes = disabled.isEmpty ? envelopes : envelopes.filter { !disabled.contains($0.agent) }
-                if errors > 0 { await eventStore.recordParseError(count: errors) }
-                if !filteredEnvelopes.isEmpty {
-                    let updated = await eventStore.ingestBatch(filteredEnvelopes)
-                    onBatchIngested()
-                    try persistSessionsIfChanged(await eventStore.snapshot())
-                    try await persistAndCorrelate(updated, correlate: !filteredEnvelopes.allSatisfy { $0.phase == .modelUpdate })
-                    try await enrichPatchFiles(envelopes: filteredEnvelopes, completed: updated)
-                } else if errors > 0 {
-                    onBatchIngested()
-                }
-                // Durable acknowledgement: save spool byte checkpoint ONLY after SQLite commits succeed.
-                if let checkpoint {
-                    try historyStore?.saveCheckpoint(
-                        filePath: checkpoint.filePath,
-                        byteOffset: checkpoint.byteOffset,
-                        inode: checkpoint.inode
-                    )
+                let (disabled, paused) = watcherLock.withLock { (disabledAgents, monitoringPaused) }
+                let agentFiltered = disabled.isEmpty ? envelopes : envelopes.filter { !disabled.contains($0.agent) }
+                let filteredEnvelopes = paused ? agentFiltered.filter { $0.securityBlocked == true } : agentFiltered
+                if errors > 0 && !paused { await eventStore.recordParseError(count: errors) }
+                do {
+                    if !filteredEnvelopes.isEmpty {
+                        let updated = await eventStore.ingestBatch(filteredEnvelopes)
+                        try persistSessionsIfChanged(await eventStore.snapshot())
+                        try await persistAndCorrelate(updated, correlate: !filteredEnvelopes.allSatisfy { $0.phase == .modelUpdate })
+                        try await enrichPatchFiles(envelopes: filteredEnvelopes, completed: updated)
+                        onBatchIngested()
+                    } else if errors > 0 && !paused {
+                        onBatchIngested()
+                    }
+                    // Durable acknowledgement: save spool byte checkpoint ONLY when every earlier batch
+                    // for this file committed contiguously and this batch succeeded.
+                    if let checkpoint, !failedSpoolFiles.contains(checkpoint.filePath) {
+                        try historyStore?.saveCheckpoint(
+                            filePath: checkpoint.filePath,
+                            byteOffset: checkpoint.byteOffset,
+                            inode: checkpoint.inode
+                        )
+                    }
+                } catch {
+                    if let checkpoint {
+                        failedSpoolFiles.insert(checkpoint.filePath)
+                    }
+                    throw error
                 }
             case .tokenObservations(let observations):
-                let disabled = watcherLock.withLock { disabledAgents }
+                let (disabled, paused) = watcherLock.withLock { (disabledAgents, monitoringPaused) }
+                guard !paused else { break }
                 let filtered = disabled.isEmpty ? observations : observations.filter { !disabled.contains($0.agent) }
                 try await applyTokenObservations(filtered)
             case .scanTranscripts(let home, let now):
-                let disabled = watcherLock.withLock { disabledAgents }
+                let (disabled, paused) = watcherLock.withLock { (disabledAgents, monitoringPaused) }
+                guard !paused else { break }
                 let includedAgents = Set([AgentKind.claudeCode, .codex, .antigravity]).subtracting(disabled)
                 let codexFiles = includedAgents.contains(.codex)
-                    ? ModelTranscriptReader.recentCodexSessionFiles(in: codexSessionsRoot, cutoff: now.addingTimeInterval(-30 * 86_400))
+                    ? ModelTranscriptReader.recentCodexSessionFiles(in: codexSessionsRoot, cutoff: now.addingTimeInterval(-Double(retentionDays) * 86_400))
                     : []
                 let dayStart = Calendar.current.startOfDay(for: now)
                 let resumed = codexFiles.filter { $0.modified >= dayStart }
@@ -499,6 +573,7 @@ public final class EventCollector: @unchecked Sendable {
                         self.historyStore?.loadTokenWatermark(for: path) ?? self.memoryTokenWatermarks[path]
                     },
                     now: now,
+                    retentionDays: retentionDays,
                     includeCodexSessions: !disabled.contains(.codex),
                     excludedCodexPaths: excludedCodex,
                     includedAgents: includedAgents,
@@ -526,9 +601,14 @@ public final class EventCollector: @unchecked Sendable {
                     liveClaudeSessionIDs: liveClaudeSessionIDs,
                     startupCatchUpCutoff: collectorStartedAt
                 )
-                if !changed.isEmpty {
-                    try historyStore?.upsertSessions(changed)
-                    for session in changed { lastPersistedSessions[session.id] = session }
+                if !changed.closedCalls.isEmpty {
+                    try historyStore?.upsertBatch(changed.closedCalls.map { ActivityHistoryItem.fromToolEvent($0) })
+                }
+                if !changed.sessions.isEmpty {
+                    try historyStore?.upsertSessions(changed.sessions)
+                    for session in changed.sessions { lastPersistedSessions[session.id] = session }
+                }
+                if !changed.sessions.isEmpty || !changed.closedCalls.isEmpty {
                     onBatchIngested()
                     onHistoryChanged?()
                 }
@@ -537,6 +617,7 @@ public final class EventCollector: @unchecked Sendable {
                     guard let historyStore else {
                         throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "Activity history database is unavailable."])
                     }
+                    try await commitPendingObservations(to: historyStore)
                     let policy = (try? guardPolicyStore?.loadValidated()) ?? GuardPolicySnapshot.defaultPolicy()
                     let persistedES = esBatch?.snapshot.instanceID != nil ? try historyStore.loadObservationCursor(for: .es) : nil
                     let persistedNE = neBatch?.snapshot.instanceID != nil ? try historyStore.loadObservationCursor(for: .ne) : nil
@@ -585,18 +666,7 @@ public final class EventCollector: @unchecked Sendable {
                         policy: policy,
                         correlator: correlatorInstance
                     )
-                    if !result.corroboratedToolCallKeys.isEmpty {
-                        await eventStore.markCorroborated(toolCallKeys: result.corroboratedToolCallKeys)
-                        try historyStore.markCorroborated(idempotencyKeys: result.corroboratedToolCallKeys)
-                        onBatchIngested()
-                    }
-                    if !result.observedSessionIDsByAgent.isEmpty {
-                        let changedSessions = await eventStore.markOSObservationSessions(result.observedSessionIDsByAgent)
-                        if !changedSessions.isEmpty {
-                            try historyStore.upsertSessions(changedSessions)
-                            onBatchIngested()
-                        }
-                    }
+                    let changedSessions = await eventStore.markOSObservationSessions(result.observedSessionIDsByAgent)
                     var cursors: [OSObservationStream: OSObservationCursor] = [:]
                     if let esBatch, let instance = esBatch.snapshot.instanceID {
                         cursors[.es] = OSObservationCursor(instanceID: instance, sequence: esBatch.nextSeq)
@@ -604,11 +674,8 @@ public final class EventCollector: @unchecked Sendable {
                     if let neBatch, let instance = neBatch.snapshot.instanceID {
                         cursors[.ne] = OSObservationCursor(instanceID: instance, sequence: neBatch.nextSeq)
                     }
-                    if try historyStore.upsertIncidentsAndAnchors(result.incidents, source: .processObservation,
-                        historyItems: result.historyItems, observationCursors: cursors) { onHistoryChanged?() }
-                    if !result.incidents.isEmpty {
-                        onSecurityIncidents?(result.incidents, result.shouldNotify)
-                    }
+                    pendingObservationCommit = PendingObservationCommit(result: result, sessions: changedSessions, cursors: cursors)
+                    try await commitPendingObservations(to: historyStore)
                     onCommitted?(true)
                 } catch {
                     onCommitted?(false)
@@ -616,7 +683,14 @@ public final class EventCollector: @unchecked Sendable {
                 }
             case .wakePrune:
                 await runRetentionAndSpoolSweep()
-                runVerifiedBackupIfDue()
+            case .maintenance:
+                let fileBytes = historyStore.flatMap {
+                    (try? FileManager.default.attributesOfItem(atPath: $0.databaseURL.path)[.size] as? NSNumber)?.uint64Value
+                } ?? 0
+                if Date().timeIntervalSince(lastMaintenanceAt) >= 300 ||
+                    fileBytes >= HistoryStore.defaultMaxDatabaseBytes {
+                    await runRetentionAndSpoolSweep()
+                }
             case .journal(let items):
                 try persistAuthoritativeHistory(items)
             case .incidents(let incidents, let source, let notify):
@@ -625,15 +699,15 @@ public final class EventCollector: @unchecked Sendable {
             case .clear(let completion):
                 let cutoff = Date()
                 do {
-                    if let historyStore {
-                        try historyStore.clearAllHistory(
-                            spoolDirectory: spoolDirectory,
-                            journalDirectory: journalStore?.directoryURL ?? spoolDirectory,
-                            through: cutoff
-                        )
-                    } else {
-                        try journalStore?.clearAll()
+                    guard let historyStore else {
+                        throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "Activity history database is unavailable; history was not cleared."])
                     }
+                    try historyStore.clearAllHistory(
+                        spoolDirectory: spoolDirectory,
+                        journalDirectory: journalStore?.directoryURL ?? spoolDirectory,
+                        through: cutoff
+                    )
+                    failedSpoolFiles.removeAll()
                     await eventStore.clearToday(through: cutoff)
                     await sessionAggregator.clearAll()
                     codexContextLock.withLock {
@@ -642,6 +716,7 @@ public final class EventCollector: @unchecked Sendable {
                     }
                     memoryTokenWatermarks.removeAll()
                     pendingPatchDetails.removeAll()
+                    pendingObservationCommit = nil
                     lastPersistedSessions.removeAll()
                     correlator?.reset()
                     osCorrelator.reset()
@@ -656,6 +731,7 @@ public final class EventCollector: @unchecked Sendable {
                         }
                         memoryTokenWatermarks.removeAll()
                         pendingPatchDetails.removeAll()
+                        pendingObservationCommit = nil
                         lastPersistedSessions.removeAll()
                         correlator?.reset()
                         osCorrelator.reset()
@@ -675,6 +751,22 @@ public final class EventCollector: @unchecked Sendable {
         }
     }
 
+    private func commitPendingObservations(to historyStore: HistoryStore) async throws {
+        guard let pending = pendingObservationCommit else { return }
+        // Keep the already-correlated result until its durable cursor and evidence commit together.
+        try historyStore.upsertSessions(pending.sessions)
+        let changed = try historyStore.upsertIncidentsAndAnchors(pending.result.incidents, source: .processObservation,
+            historyItems: pending.result.historyItems, observationCursors: pending.cursors,
+            corroboratedToolCallKeys: pending.result.corroboratedToolCallKeys)
+        pendingObservationCommit = nil
+        if !pending.result.corroboratedToolCallKeys.isEmpty {
+            await eventStore.markCorroborated(toolCallKeys: pending.result.corroboratedToolCallKeys)
+        }
+        if !pending.sessions.isEmpty || !pending.result.corroboratedToolCallKeys.isEmpty { onBatchIngested() }
+        if changed { onHistoryChanged?() }
+        if !pending.result.incidents.isEmpty { onSecurityIncidents?(pending.result.incidents, pending.result.shouldNotify) }
+    }
+
     private func rebuildHistoryIndex() async throws {
         if let historyStore {
             let journalDir = journalStore?.directoryURL
@@ -688,7 +780,8 @@ public final class EventCollector: @unchecked Sendable {
 
     private func applyTokenObservations(_ observations: [ParsedTokenObservation], now: Date = Date()) async throws {
         guard !observations.isEmpty else { return }
-        let cutoff = historyStore?.historyClearedThrough ?? .distantPast
+        let cutoff = max(historyStore?.historyClearedThrough ?? .distantPast,
+                         now.addingTimeInterval(-Double(retentionDays) * 86_400))
         let valid = observations.filter { $0.completedAt > cutoff }
         guard !valid.isEmpty else { return }
 
@@ -719,8 +812,9 @@ public final class EventCollector: @unchecked Sendable {
     private func persistSessionsIfChanged(_ snapshot: EventStoreSnapshot) throws {
         guard let historyStore else { return }
         var dirty: [SessionRecord] = []
+        let cutoff = Date().addingTimeInterval(-Double(retentionDays) * 86_400)
         for records in snapshot.sessionsByAgent.values {
-            for session in records {
+            for session in records where session.lastActivityAt >= cutoff {
                 if lastPersistedSessions[session.id] != session {
                     dirty.append(session)
                 }
@@ -828,27 +922,43 @@ public final class EventCollector: @unchecked Sendable {
         }
     }
 
-    private func runVerifiedBackupIfDue(now: Date = Date()) {
-        guard let historyStore else { return }
-        let interval: TimeInterval = 4 * 3600
-        if let last = historyStore.lastBackupTimestamp(), now.timeIntervalSince(last) < interval {
-            onBackupError?(nil)
-            return
-        }
-        do {
-            _ = try historyStore.createVerifiedBackup(retentionDays: retentionDays)
-            onBackupError?(nil)
-        } catch {
-            // Backup failures must never interrupt or fail primary SQLite ingestion.
-            onBackupError?(error.localizedDescription)
-        }
-    }
-
     private func runRetentionAndSpoolSweep(now: Date = Date()) async {
+        lastMaintenanceAt = now
         await ingestPendingSpoolFilesIfNeeded(now: now)
-        SpoolPaths.pruneOldSpoolFiles(in: spoolDirectory)
         journalStore?.prune(retentionDays: retentionDays)
-        historyStore?.prune(retentionDays: retentionDays)
+        do {
+            if let historyStore, FileManager.default.fileExists(atPath: spoolDirectory.path) {
+                try SecureStorage.withJournalWriteLock(in: spoolDirectory) {
+                    JournalStore.pruneDirectory(spoolDirectory, maxAge: TimeInterval(SpoolPaths.defaultSpoolRetentionHours) * 3600,
+                        maxTotalBytes: SpoolPaths.defaultMaxSpoolBytes, canRemove: { url in
+                            var info = stat()
+                            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                                  info.st_uid == geteuid(), info.st_nlink == 1 else { return false }
+                            let modified = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec))
+                            if modified < now.addingTimeInterval(-Double(retentionDays) * 86_400) { return true }
+                            guard let checkpoint = historyStore.checkpoint(for: url.path) else { return false }
+                            return checkpoint.inode == UInt64(info.st_ino) && checkpoint.byteOffset == UInt64(max(0, info.st_size))
+                        })
+                }
+            }
+            let cutoff = now.addingTimeInterval(-Double(retentionDays) * 86_400)
+            let historyDeleted = try historyStore?.prune(retentionDays: retentionDays) == true
+            let memoryChanged = await eventStore.pruneHistory(before: cutoff)
+            lastPersistedSessions = lastPersistedSessions.filter { $0.value.lastActivityAt >= cutoff }
+            if historyDeleted, let historyStore {
+                await sessionAggregator.clearAll()
+                let sessions = historyStore.querySessions(limit: 200)
+                await sessionAggregator.hydrate(invocations: historyStore.queryModelInvocations(limit: 64), sessions: sessions)
+                await sessionAggregator.applyAuthoritativeDatabaseTotals(historyStore.queryUntruncatedTokenTotals(now: now))
+                let snapshot = await eventStore.snapshot(now: now)
+                let aggregation = await sessionAggregator.snapshot(sessions: snapshot.sessionsByAgent, now: now)
+                await eventStore.updateTokenAggregation(aggregation)
+            }
+            if memoryChanged || historyDeleted { onBatchIngested() }
+            if historyDeleted { onHistoryChanged?() }
+        } catch {
+            onPersistenceError?(error.localizedDescription)
+        }
     }
 
     private func ingestPendingSpoolFilesIfNeeded(now: Date = Date()) async {
@@ -871,24 +981,42 @@ public final class EventCollector: @unchecked Sendable {
                   vals.isSymbolicLink == false,
                   let modified = vals.contentModificationDate,
                   modified >= retentionCutoff else { continue }
-            let fileSize = UInt64(max(0, vals.fileSize ?? 0))
-            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-            let inode = (attrs?[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-            let cp = historyStore.checkpoint(for: url.path)
-            let startOffset = (cp != nil && cp?.inode == inode && fileSize >= cp!.byteOffset) ? cp!.byteOffset : 0
-            guard startOffset < fileSize else { continue }
-
             let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard fd >= 0 else { continue }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            _ = try? handle.seek(toOffset: startOffset)
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_uid == geteuid(), info.st_nlink == 1 else { continue }
+            let fileSize = UInt64(max(0, info.st_size))
+            let inode = UInt64(info.st_ino)
+            let checkpoint = historyStore.checkpoint(for: url.path)
+            let startOffset = checkpoint.flatMap { $0.inode == inode && fileSize >= $0.byteOffset ? $0.byteOffset : nil } ?? 0
+            guard startOffset < fileSize, (try? handle.seek(toOffset: startOffset)) != nil else { continue }
             let remaining = min(Int(fileSize - startOffset), 8 * 1024 * 1024)
             guard let data = try? handle.read(upToCount: remaining), !data.isEmpty else { continue }
-            let lines = data.split(separator: 0x0A).compactMap { String(data: Data($0), encoding: .utf8) }
+            // Only acknowledge complete JSONL records; a bounded read can end inside a record.
+            guard let newline = data.lastIndex(of: 0x0A) else {
+                // A line larger than the read budget is malformed. Scan in bounded chunks
+                // until its terminator; never acknowledge bytes of the following record.
+                var scanned = startOffset + UInt64(data.count)
+                while scanned < fileSize {
+                    let length = Int(min(fileSize - scanned, 64 * 1024))
+                    guard let more = try? handle.read(upToCount: length), !more.isEmpty else { break }
+                    if let delimiter = more.firstIndex(of: 0x0A) {
+                        await eventStore.recordParseError(count: 1)
+                        do { try historyStore.saveCheckpoint(filePath: url.path, byteOffset: scanned + UInt64(delimiter + 1), inode: inode) }
+                        catch { onPersistenceError?(error.localizedDescription) }
+                        break
+                    }
+                    scanned += UInt64(more.count)
+                }
+                continue
+            }
+            let complete = data[...newline]
             var envelopes: [HookEnvelope] = []
             var parseErrors = 0
-            for line in lines {
-                if let env = try? decoder.decode(HookEnvelope.self, from: Data(line.utf8)) {
+            for line in complete.split(separator: 0x0A) {
+                if let env = try? decoder.decode(HookEnvelope.self, from: Data(line)) {
                     envelopes.append(env)
                 } else {
                     parseErrors += 1
@@ -900,12 +1028,12 @@ public final class EventCollector: @unchecked Sendable {
                 try? persistSessionsIfChanged(await eventStore.snapshot(now: now))
                 do {
                     try await persistAndCorrelate(updated, correlate: !envelopes.allSatisfy { $0.phase == .modelUpdate })
-                    try historyStore.saveCheckpoint(filePath: url.path, byteOffset: startOffset + UInt64(data.count), inode: inode)
+                    try historyStore.saveCheckpoint(filePath: url.path, byteOffset: startOffset + UInt64(complete.count), inode: inode)
                 } catch {
                     onPersistenceError?(error.localizedDescription)
                 }
             } else {
-                try? historyStore.saveCheckpoint(filePath: url.path, byteOffset: startOffset + UInt64(data.count), inode: inode)
+                try? historyStore.saveCheckpoint(filePath: url.path, byteOffset: startOffset + UInt64(complete.count), inode: inode)
             }
         }
     }

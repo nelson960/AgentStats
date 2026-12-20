@@ -193,14 +193,14 @@ public enum CommandFormatter {
 
     static func unwrapShellWrapper(_ command: String) -> String {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        for prefix in ["/bin/zsh -lc ", "/bin/zsh -c ", "/bin/bash -lc ", "/bin/bash -c ", "/bin/sh -c ", "zsh -lc ", "zsh -c ", "bash -lc ", "bash -c ", "sh -c "] {
-            if trimmed.hasPrefix(prefix) {
-                let inner = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if (inner.hasPrefix("'") && inner.hasSuffix("'") && inner.count >= 2) ||
-                    (inner.hasPrefix("\"") && inner.hasSuffix("\"") && inner.count >= 2) {
-                    return String(inner.dropFirst().dropLast())
-                }
-                return inner
+        let tokens = tokenize(trimmed)
+        guard let executable = tokens.first,
+              ["sh", "bash", "zsh", "dash", "ksh"].contains(normalizedExecutableName(executable)) else { return trimmed }
+        for index in tokens.indices.dropFirst() {
+            let flag = tokens[index]
+            guard flag.hasPrefix("-") else { break }
+            if !flag.hasPrefix("--") && flag.dropFirst().contains("c"), index + 1 < tokens.count {
+                return tokens[index + 1]
             }
         }
         return trimmed

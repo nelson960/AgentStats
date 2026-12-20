@@ -14,17 +14,20 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
     static let shared = NEObservationBridge()
 
     private struct ProcessIdentity: Hashable {
+        let userID: uid_t
         let pid: Int32
         let pidVersion: Int32
     }
 
     private struct TrackedAgentEntry {
+        let userID: uid_t
         let pidVersion: Int32
         let agent: AgentKind
         let expiresAtMs: Int64
     }
 
     private struct FlowCoalesceKey: Hashable {
+        let userID: uid_t
         let pid: Int32
         let pidVersion: Int32
         let destination: String
@@ -33,6 +36,7 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
     }
 
     private struct ActiveFlowEntry {
+        let userID: uid_t
         let agent: AgentKind
         let sourcePID: Int32
         let sourcePIDVersion: Int32
@@ -48,21 +52,27 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
     private let logger = Logger(subsystem: SystemExtensionConstants.neBundleID, category: "ne")
     private let lock = NSLock()
     private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
     private var listener: NSXPCListener?
     private let instanceID = UUID()
 
     private var filterState: NEFilterHealthState = .stopped
     private var statusDetail: String = "Waiting for NEFilterManager activation."
-    private var totalFlowsObserved: UInt64 = 0
-    private var flowsWithHostname: UInt64 = 0
-    private var flowsWithoutHostname: UInt64 = 0
-    private var authenticatedXPCConnections: UInt64 = 0
-    private var didLogFirstFlow = false
+    private final class UserState {
+        var totalFlowsObserved: UInt64 = 0
+        var flowsWithHostname: UInt64 = 0
+        var flowsWithoutHostname: UInt64 = 0
+        var authenticatedXPCConnections: UInt64 = 0
+        var nextSeq: UInt64 = 1
 
-    private var nextSeq: UInt64 = 1
-    private var lowestRetainedSeq: UInt64 = 1
-    private var flowBuffer: [NEFlowObservation] = []
+        func allocateSequence() -> UInt64 {
+            defer { nextSeq &+= 1 }
+            return nextSeq
+        }
+    }
+
+    private var users: [uid_t: UserState] = [:]
+    private var didLogFirstFlow = false
+    private var flowBuffer = UserObservationBuffer<NEFlowObservation>(capacity: maxBufferSize)
     private var trackedByPID: [Int32: TrackedAgentEntry] = [:]
     private var nonAgentCache: [ProcessIdentity: Int64] = [:]
     private var recentFlowCoalesce: [FlowCoalesceKey: Int64] = [:]
@@ -72,6 +82,18 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
     private static let maxBufferSize = 4096
     private static let maxNonAgentCache = 2048
     private static let maxActiveFlows = 2048
+
+    private func userStateLocked(_ uid: uid_t) -> UserState {
+        if let state = users[uid] { return state }
+        let state = UserState()
+        users[uid] = state
+        return state
+    }
+
+    private func appIdentity(_ tokenData: Data?, for uid: uid_t) -> (pid: Int32, pidVersion: Int32) {
+        guard let token = XPCConnectionHelper.auditToken(from: tokenData), audit_token_to_ruid(token) == uid else { return (0, 0) }
+        return (audit_token_to_pid(token), audit_token_to_pidversion(token))
+    }
 
     func startXPC() {
         lock.withLock {
@@ -116,7 +138,7 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
         let uid = audit_token_to_ruid(token)
         let pid = audit_token_to_pid(token)
         let version = audit_token_to_pidversion(token)
-        guard pid > 1, version > 0, let policy = lock.withLock({ protectedPolicies[uid] }) else { return false }
+        guard uid != 0, pid > 1, version > 0, let policy = lock.withLock({ protectedPolicies[uid] }) else { return false }
         let endpoint = Self.describeEndpoint(flow)
         let parsed = SocketTracker.parseEndpoint(endpoint)
         let hostname = flow.remoteHostname
@@ -124,29 +146,32 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
                                                                          port: parsed.port == 0 ? nil : Int(parsed.port)),
               let agent = ProcessMonitor.verifiedAgentLineage(startPID: pid, userID: uid, expectedVersion: version,
                                                               deadlineUptime: DispatchTime.now().uptimeNanoseconds + 10_000_000) else { return false }
-        let app = XPCConnectionHelper.auditTokenIDs(from: flow.sourceAppAuditToken)
+        let app = appIdentity(flow.sourceAppAuditToken, for: uid)
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         return lock.withLock {
             guard protectedPolicies[uid]?.policyVersion == policy.policyVersion else { return false }
-            let observation = NEFlowObservation(seq: nextSeq, timestampMs: now, sourcePID: pid, sourcePIDVersion: version,
+            let state = userStateLocked(uid)
+            let seq = state.allocateSequence()
+            let observation = NEFlowObservation(seq: seq, timestampMs: now, sourcePID: pid, sourcePIDVersion: version,
                 appPID: app.pid, appPIDVersion: app.pidVersion, agent: agent.rawValue, remoteHostname: hostname,
                 remoteEndpoint: endpoint, socketProtocol: flow.socketProtocol, direction: "outbound",
                 authorizationRuleID: "destination-block-\(rule.id)", authorizationPolicyVersion: policy.policyVersion,
                 authorizationEventID: UUID())
-            nextSeq &+= 1
-            totalFlowsObserved &+= 1
-            if hostname?.isEmpty == false { flowsWithHostname &+= 1 } else { flowsWithoutHostname &+= 1 }
-            appendFlowLocked(observation)
+            state.totalFlowsObserved &+= 1
+            if hostname?.isEmpty == false { state.flowsWithHostname &+= 1 } else { state.flowsWithoutHostname &+= 1 }
+            flowBuffer.append(observation, for: uid, sequence: seq)
             return true
         }
     }
 
     func needsDestinationInspection(_ flow: NEFilterSocketFlow) -> Bool {
-        guard flow.direction == .outbound, Self.describeEndpoint(flow) == nil,
+        guard flow.direction == .outbound,
               let token = XPCConnectionHelper.auditToken(from: flow.sourceProcessAuditToken) else { return false }
         let uid = audit_token_to_ruid(token)
-        guard let policy = lock.withLock({ protectedPolicies[uid] }), policy.globalProtectionActive,
-              policy.trustedDestinations.contains(where: { $0.isEnabled && $0.action == .block }) else { return false }
+        let endpoint = SocketTracker.parseEndpoint(Self.describeEndpoint(flow))
+        guard let policy = lock.withLock({ protectedPolicies[uid] }),
+              NENetworkPolicyConfiguration.needsDestinationMetadata(policy: policy, address: endpoint.address,
+                  hostname: flow.remoteHostname, port: endpoint.port == 0 ? nil : Int(endpoint.port)) else { return false }
         return ProcessMonitor.verifiedAgentLineage(startPID: audit_token_to_pid(token), userID: uid,
             expectedVersion: audit_token_to_pidversion(token), deadlineUptime: DispatchTime.now().uptimeNanoseconds + 10_000_000) != nil
     }
@@ -162,11 +187,14 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
     /// Returns `true` if the flow belongs to a tracked agent (so the provider enables `shouldReport` + stats only for agent flows).
     func observeSocketFlow(_ socketFlow: NEFilterSocketFlow) -> Bool {
         let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
-        let sourceIDs = XPCConnectionHelper.auditTokenIDs(from: socketFlow.sourceProcessAuditToken ?? socketFlow.sourceAppAuditToken)
-        let appIDs = XPCConnectionHelper.auditTokenIDs(from: socketFlow.sourceAppAuditToken)
-        guard sourceIDs.pid > 0 else { return false }
+        guard let token = XPCConnectionHelper.auditToken(from: socketFlow.sourceProcessAuditToken ?? socketFlow.sourceAppAuditToken) else { return false }
+        let uid = audit_token_to_ruid(token)
+        let sourceIDs = (pid: audit_token_to_pid(token), pidVersion: audit_token_to_pidversion(token))
+        let appIDs = appIdentity(socketFlow.sourceAppAuditToken, for: uid)
+        guard uid != 0, sourceIDs.pid > 1, sourceIDs.pidVersion > 0 else { return false }
 
         guard let agent = resolveAgent(
+            userID: uid,
             sourcePID: sourceIDs.pid,
             sourcePIDVersion: sourceIDs.pidVersion,
             appPID: appIDs.pid,
@@ -183,6 +211,7 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
         let destKey = cleanHostname ?? endpointDesc ?? "unknown"
         let flowUUID = socketFlow.identifier
         let coalesceKey = FlowCoalesceKey(
+            userID: uid,
             pid: sourceIDs.pid,
             pidVersion: sourceIDs.pidVersion,
             destination: destKey,
@@ -196,6 +225,7 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
                 for (k, _) in oldest { activeFlowsByUUID.removeValue(forKey: k) }
             }
             activeFlowsByUUID[flowUUID] = ActiveFlowEntry(
+                userID: uid,
                 agent: agent,
                 sourcePID: sourceIDs.pid,
                 sourcePIDVersion: sourceIDs.pidVersion,
@@ -213,18 +243,25 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
             }
             if recentFlowCoalesce.count >= Self.maxBufferSize {
                 recentFlowCoalesce = recentFlowCoalesce.filter { nowMs - $0.value < 5000 }
+                if recentFlowCoalesce.count >= Self.maxBufferSize {
+                    for (key, _) in recentFlowCoalesce.sorted(by: { $0.value < $1.value }).prefix(1024) {
+                        recentFlowCoalesce.removeValue(forKey: key)
+                    }
+                }
             }
             recentFlowCoalesce[coalesceKey] = nowMs
 
-            totalFlowsObserved &+= 1
+            let state = userStateLocked(uid)
+            state.totalFlowsObserved &+= 1
             if cleanHostname != nil {
-                flowsWithHostname &+= 1
+                state.flowsWithHostname &+= 1
             } else {
-                flowsWithoutHostname &+= 1
+                state.flowsWithoutHostname &+= 1
             }
 
+            let seq = state.allocateSequence()
             let obs = NEFlowObservation(
-                seq: nextSeq,
+                seq: seq,
                 timestampMs: nowMs,
                 sourcePID: sourceIDs.pid,
                 sourcePIDVersion: sourceIDs.pidVersion,
@@ -236,8 +273,7 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
                 socketProtocol: socketFlow.socketProtocol,
                 direction: direction
             )
-            nextSeq &+= 1
-            appendFlowLocked(obs)
+            flowBuffer.append(obs, for: uid, sequence: seq)
 
             if !didLogFirstFlow {
                 didLogFirstFlow = true
@@ -247,7 +283,7 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
         }
 
         if shouldLogFirst {
-            logger.info("First NE agent flow: agent=\(agent.rawValue, privacy: .public) pid=\(sourceIDs.pid) host=\(cleanHostname ?? "-", privacy: .public) endpoint=\(endpointDesc ?? "-", privacy: .public)")
+            logger.info("First NE agent flow: agent=\(agent.rawValue, privacy: .public) pid=\(sourceIDs.pid) host=\(cleanHostname ?? "-", privacy: .private) endpoint=\(endpointDesc ?? "-", privacy: .private)")
         }
         return true
     }
@@ -272,8 +308,9 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
             // Update resolved hostname if NEFilterFlow populated SNI later during handshake
             let reportHost = (flow as? NEFilterSocketFlow)?.remoteHostname?.trimmingCharacters(in: .whitespacesAndNewlines)
             let hostname = entry.remoteHostname ?? ((reportHost?.isEmpty == false) ? reportHost : nil)
+            let seq = userStateLocked(entry.userID).allocateSequence()
             let obs = NEFlowObservation(
-                seq: nextSeq,
+                seq: seq,
                 timestampMs: entry.startedAtMs,
                 sourcePID: entry.sourcePID,
                 sourcePIDVersion: entry.sourcePIDVersion,
@@ -288,81 +325,106 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
                 bytesOutbound: outbound,
                 durationMs: durationMs
             )
-            nextSeq &+= 1
-            appendFlowLocked(obs)
+            flowBuffer.append(obs, for: entry.userID, sequence: seq)
         }
     }
 
     // MARK: - NSXPCListenerDelegate & AgentStatsNEXPCProtocol
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
+        let uid = newConnection.effectiveUserIdentifier
+        guard uid != 0 else { return false }
         XPCConnectionHelper.configureIncomingHostConnection(newConnection)
         newConnection.exportedInterface = NSXPCInterface(with: AgentStatsNEXPCProtocol.self)
         newConnection.exportedObject = self
         lock.withLock {
-            authenticatedXPCConnections &+= 1
+            userStateLocked(uid).authenticatedXPCConnections &+= 1
         }
         newConnection.resume()
         return true
     }
 
     func fetchStatus(reply: @escaping (Data?, NSError?) -> Void) {
-        encodeJSON(buildSnapshot(), reply: reply)
+        guard let uid = NSXPCConnection.current()?.effectiveUserIdentifier, uid != 0 else {
+            reply(nil, CocoaError(.fileReadNoPermission) as NSError)
+            return
+        }
+        encodeJSON(buildSnapshot(for: uid), reply: reply)
     }
 
     func fetchFlows(sinceSeq: UInt64, seedsData: Data?, reply: @escaping (Data?, NSError?) -> Void) {
-        if let seedsData, let seeds = try? decoder.decode([NETrackedAgentSeed].self, from: seedsData) {
-            applyTrackedSeeds(seeds)
+        guard let uid = NSXPCConnection.current()?.effectiveUserIdentifier, uid != 0 else {
+            reply(nil, CocoaError(.fileReadNoPermission) as NSError)
+            return
         }
-        let batch = drainBatch(sinceSeq: sinceSeq)
-        encodeJSON(batch, reply: reply)
+        if let seedsData {
+            do {
+                guard seedsData.count <= 1_048_576 else { throw CocoaError(.fileReadTooLarge) }
+                let seeds = try JSONDecoder().decode([NETrackedAgentSeed].self, from: seedsData)
+                applyTrackedSeeds(seeds, for: uid)
+            } catch {
+                reply(nil, error as NSError)
+                return
+            }
+        }
+        encodeJSON(drainBatch(sinceSeq: sinceSeq, for: uid), reply: reply)
     }
 
     // MARK: - Agent Resolution & Seed Sync
 
-    private func applyTrackedSeeds(_ seeds: [NETrackedAgentSeed]) {
-        let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+    private func applyTrackedSeeds(_ seeds: [NETrackedAgentSeed], for uid: uid_t) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        var verified: [Int32: TrackedAgentEntry] = [:]
+        for seed in seeds {
+            guard let agent = AgentKind(rawValue: seed.agent),
+                  let identity = ProcessMonitor.verifiedObservationSeed(
+                    pid: seed.pid, userID: uid, startTimeSeconds: seed.startTimeSeconds,
+                    startTimeMicroseconds: seed.startTimeMicroseconds, expectedVersion: seed.pidVersion
+                  ) else { continue }
+            verified[seed.pid] = TrackedAgentEntry(userID: uid, pidVersion: audit_token_to_pidversion(identity.token),
+                                                   agent: agent, expiresAtMs: nowMs + 10_000)
+        }
         lock.withLock {
             trackedByPID = trackedByPID.filter { $0.value.expiresAtMs >= nowMs }
-            for seed in seeds where seed.pid > 0 {
-                guard let agent = AgentKind(rawValue: seed.agent) else { continue }
-                if let existing = trackedByPID[seed.pid],
-                   existing.pidVersion > 0, seed.pidVersion > 0, existing.pidVersion != seed.pidVersion {
-                    trackedByPID.removeValue(forKey: seed.pid)
-                }
-                trackedByPID[seed.pid] = TrackedAgentEntry(
-                    pidVersion: seed.pidVersion,
-                    agent: agent,
-                    expiresAtMs: nowMs + 10_000
-                )
-                if seed.pidVersion > 0 {
-                    nonAgentCache.removeValue(forKey: ProcessIdentity(pid: seed.pid, pidVersion: seed.pidVersion))
-                }
+            for (pid, entry) in verified {
+                trackedByPID[pid] = entry
+                nonAgentCache.removeValue(forKey: ProcessIdentity(userID: uid, pid: pid, pidVersion: entry.pidVersion))
+            }
+            pruneTrackedLocked()
+        }
+    }
+
+    private func pruneTrackedLocked() {
+        if trackedByPID.count > Self.maxBufferSize {
+            let oldest = trackedByPID.sorted { $0.value.expiresAtMs < $1.value.expiresAtMs }
+            for (pid, _) in oldest.prefix(trackedByPID.count - Self.maxBufferSize) {
+                trackedByPID.removeValue(forKey: pid)
             }
         }
     }
 
     private func resolveAgent(
+        userID uid: uid_t,
         sourcePID: Int32,
         sourcePIDVersion: Int32,
         appPID: Int32,
         appPIDVersion: Int32,
         nowMs: Int64
     ) -> AgentKind? {
-        let sourceKey = ProcessIdentity(pid: sourcePID, pidVersion: sourcePIDVersion)
-        let cachedResult: (matched: AgentKind?, isKnownNonAgent: Bool, trackedSnapshot: [Int32: TrackedAgentEntry]) = lock.withLock {
+        let sourceKey = ProcessIdentity(userID: uid, pid: sourcePID, pidVersion: sourcePIDVersion)
+        let cachedResult: (matched: AgentKind?, isKnownNonAgent: Bool) = lock.withLock {
             if let entry = trackedByPID[sourcePID], entry.expiresAtMs >= nowMs,
-               entry.pidVersion == 0 || sourcePIDVersion == 0 || entry.pidVersion == sourcePIDVersion {
-                return (entry.agent, false, [:])
+               entry.userID == uid, entry.pidVersion == sourcePIDVersion {
+                return (entry.agent, false)
             }
             if appPID > 0, let appEntry = trackedByPID[appPID], appEntry.expiresAtMs >= nowMs,
-               appEntry.pidVersion == 0 || appPIDVersion == 0 || entryVersionMatches(appEntry.pidVersion, appPIDVersion) {
-                return (appEntry.agent, false, [:])
+               appEntry.userID == uid, appEntry.pidVersion == appPIDVersion {
+                return (appEntry.agent, false)
             }
             if let nonAgentExpiry = nonAgentCache[sourceKey], nonAgentExpiry >= nowMs {
-                return (nil, true, [:])
+                return (nil, true)
             }
-            return (nil, false, trackedByPID)
+            return (nil, false)
         }
 
         if let matched = cachedResult.matched {
@@ -372,14 +434,17 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
             return nil
         }
 
-        // Best-effort parent & executable walk outside lock for processes spawned between polls.
-        if let discovered = walkProcessLineageForAgent(startPID: sourcePID, trackedSnapshot: cachedResult.trackedSnapshot, nowMs: nowMs) {
+        // Verify live identity and ancestry outside the lock for processes spawned between polls.
+        if let discovered = ProcessMonitor.verifiedAgentLineage(startPID: sourcePID, userID: uid,
+            expectedVersion: sourcePIDVersion, deadlineUptime: DispatchTime.now().uptimeNanoseconds + 10_000_000) {
             lock.withLock {
                 trackedByPID[sourcePID] = TrackedAgentEntry(
+                    userID: uid,
                     pidVersion: sourcePIDVersion,
                     agent: discovered,
                     expiresAtMs: nowMs + 10_000
                 )
+                pruneTrackedLocked()
             }
             return discovered
         }
@@ -399,92 +464,39 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
         return nil
     }
 
-    private func entryVersionMatches(_ expected: Int32, _ actual: Int32) -> Bool {
-        expected == 0 || actual == 0 || expected == actual
+    private func snapshotLocked(for uid: uid_t, resident: UInt64, footprint: UInt64) -> NEExtensionStatusSnapshot {
+        let state = userStateLocked(uid)
+        let policy = protectedPolicies[uid]
+        return NEExtensionStatusSnapshot(
+            state: filterState,
+            statusDetail: statusDetail,
+            extensionPID: ProcessInfo.processInfo.processIdentifier,
+            totalFlowsObserved: state.totalFlowsObserved,
+            flowsWithHostname: state.flowsWithHostname,
+            flowsWithoutHostname: state.flowsWithoutHostname,
+            authenticatedXPCConnections: state.authenticatedXPCConnections,
+            residentBytes: resident,
+            physicalFootprintBytes: footprint,
+            recentFlows: flowBuffer.recent(for: uid, limit: 12),
+            policyVersion: policy?.policyVersion,
+            destinationBlockingActive: filterState == .active && policy.map { $0.globalProtectionActive && $0.trustedDestinations.contains { $0.isEnabled && $0.action == .block } } == true,
+            instanceID: instanceID
+        )
     }
 
-    private func walkProcessLineageForAgent(
-        startPID: Int32,
-        trackedSnapshot: [Int32: TrackedAgentEntry],
-        nowMs: Int64
-    ) -> AgentKind? {
-        var pid = startPID
-        var visited: Set<Int32> = []
-        for _ in 0..<8 {
-            guard pid > 1, visited.insert(pid).inserted else { break }
-            if let entry = trackedSnapshot[pid], entry.expiresAtMs >= nowMs {
-                return entry.agent
-            }
-            if let path = Self.procPath(pid: pid) {
-                let name = URL(fileURLWithPath: path).lastPathComponent
-                if let direct = ProcessMonitor.classifyAgent(name: name, executablePath: path, commandLine: nil) {
-                    return direct
-                }
-            }
-            var bsd = proc_bsdinfo()
-            let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
-            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize else { break }
-            pid = Int32(bsd.pbi_ppid)
-        }
-        return nil
+    private func buildSnapshot(for uid: uid_t) -> NEExtensionStatusSnapshot {
+        let mem = XPCConnectionHelper.currentProcessMemoryBytes()
+        return lock.withLock { snapshotLocked(for: uid, resident: mem.resident, footprint: mem.footprint) }
     }
 
-    private func appendFlowLocked(_ obs: NEFlowObservation) {
-        flowBuffer.append(obs)
-        if flowBuffer.count > Self.maxBufferSize {
-            flowBuffer.removeFirst(flowBuffer.count - Self.maxBufferSize)
-            if let first = flowBuffer.first {
-                lowestRetainedSeq = max(lowestRetainedSeq, first.seq)
-            }
-        }
-    }
-
-    private func buildSnapshot() -> NEExtensionStatusSnapshot {
+    private func drainBatch(sinceSeq: UInt64, for uid: uid_t) -> NEFlowBatch {
         let mem = XPCConnectionHelper.currentProcessMemoryBytes()
         return lock.withLock {
-            NEExtensionStatusSnapshot(
-                state: filterState,
-                statusDetail: statusDetail,
-                extensionPID: ProcessInfo.processInfo.processIdentifier,
-                totalFlowsObserved: totalFlowsObserved,
-                flowsWithHostname: flowsWithHostname,
-                flowsWithoutHostname: flowsWithoutHostname,
-                authenticatedXPCConnections: authenticatedXPCConnections,
-                residentBytes: mem.resident,
-                physicalFootprintBytes: mem.footprint,
-                recentFlows: Array(flowBuffer.suffix(12).reversed()),
-                policyVersion: NSXPCConnection.current().flatMap { protectedPolicies[$0.effectiveUserIdentifier]?.policyVersion },
-                destinationBlockingActive: NSXPCConnection.current().flatMap { protectedPolicies[$0.effectiveUserIdentifier] }.map { $0.globalProtectionActive && $0.trustedDestinations.contains { $0.isEnabled && $0.action == .block } },
-                instanceID: instanceID
-            )
-        }
-    }
-
-    private func drainBatch(sinceSeq: UInt64) -> NEFlowBatch {
-        let mem = XPCConnectionHelper.currentProcessMemoryBytes()
-        return lock.withLock {
-            let delta = flowBuffer.filter { $0.seq > sinceSeq }
-            let droppedBefore = (sinceSeq > 0 && sinceSeq + 1 < lowestRetainedSeq) ? lowestRetainedSeq : nil
-            let snap = NEExtensionStatusSnapshot(
-                state: filterState,
-                statusDetail: statusDetail,
-                extensionPID: ProcessInfo.processInfo.processIdentifier,
-                totalFlowsObserved: totalFlowsObserved,
-                flowsWithHostname: flowsWithHostname,
-                flowsWithoutHostname: flowsWithoutHostname,
-                authenticatedXPCConnections: authenticatedXPCConnections,
-                residentBytes: mem.resident,
-                physicalFootprintBytes: mem.footprint,
-                recentFlows: Array(flowBuffer.suffix(12).reversed()),
-                policyVersion: NSXPCConnection.current().flatMap { protectedPolicies[$0.effectiveUserIdentifier]?.policyVersion },
-                destinationBlockingActive: NSXPCConnection.current().flatMap { protectedPolicies[$0.effectiveUserIdentifier] }.map { $0.globalProtectionActive && $0.trustedDestinations.contains { $0.isEnabled && $0.action == .block } },
-                instanceID: instanceID
-            )
-            return NEFlowBatch(
-                snapshot: snap,
-                nextSeq: nextSeq &- 1,
-                droppedBeforeSeq: droppedBefore,
-                flows: delta
+            NEFlowBatch(
+                snapshot: snapshotLocked(for: uid, resident: mem.resident, footprint: mem.footprint),
+                nextSeq: userStateLocked(uid).nextSeq &- 1,
+                droppedBeforeSeq: flowBuffer.droppedBefore(for: uid, since: sinceSeq),
+                flows: flowBuffer.observations(for: uid, since: sinceSeq)
             )
         }
     }
@@ -495,13 +507,6 @@ final class NEObservationBridge: NSObject, NSXPCListenerDelegate, AgentStatsNEXP
         } catch {
             reply(nil, error as NSError)
         }
-    }
-
-    private static func procPath(pid: Int32) -> String? {
-        var buf = [CChar](repeating: 0, count: 4096)
-        let len = proc_pidpath(pid, &buf, UInt32(buf.count))
-        guard len > 0 else { return nil }
-        return String(cString: buf)
     }
 
     private static func describeEndpoint(_ flow: NEFilterSocketFlow) -> String? {
