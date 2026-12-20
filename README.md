@@ -14,15 +14,15 @@ Native macOS menu bar monitoring for Claude Code, Codex, and Antigravity, with A
 
 See which agents are working, their current models, tool activity, and macOS resource usage directly from the menu bar.
 
-![AgentStats live activity, process details, token usage, and file operations](docs/assets/agentstats-popup-demo.gif)
+![AgentStats monitoring three live agents, token, disk and network details, tool activity, and settings](docs/assets/agentstats-launch-demo.gif)
 
 ## Agent Guard
 
 Investigate sessions and subagents, inspect searchable activity and security incidents, and manage protection rules in a single native window.
 
-![Agent Guard blocked incidents and live observed file activity](docs/assets/agentguard-demo.gif)
+![Agent Guard sessions, per-session usage, activity evidence, blocked network incidents, and protection rules](docs/assets/agentguard-launch-demo.gif)
 
-*Recorded in AgentStats v0.3.0 using disposable qualification resources. Private paths are redacted.*
+*Recorded in AgentStats v0.3.0 with disposable demo projects and previously verified qualification incidents.*
 
 ## Features
 
@@ -44,23 +44,15 @@ AgentStats requires macOS 14.0 (Sonoma) or later. Release packages contain Apple
 2. Move **AgentStats.app** into `/Applications` and launch it. Public release packages are Developer ID signed and notarized.
 3. AgentStats automatically installs hooks for detected agents unless you have opted out. Open **Settings** to manage integrations, then start or reload your agent sessions.
 
-### Homebrew
+### Homebrew (planned)
 
-Homebrew distribution is planned through the project's own tap and the official Homebrew Cask repository. The intended installation commands will be available once the casks are published.
-
-Project tap:
+The project-maintained Homebrew tap will be available after the GitHub release.
 
 ```bash
 brew install --cask nelson960/tap/agentstats
 ```
 
-Official Homebrew Cask:
-
-```bash
-brew install --cask agentstats
-```
-
-Until publication, install from GitHub Releases. After installing through Homebrew, launch AgentStats from Applications and complete the same integration and optional permission setup.
+This command becomes available once the tap is published. Until then, install from GitHub Releases. After installing through Homebrew, launch AgentStats from Applications and complete the same integration and optional permission setup.
 
 ### Agent setup
 

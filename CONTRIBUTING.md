@@ -63,7 +63,7 @@ The resulting ZIP, DMG, and SHA-256 checksum file are written to `dist/`. The re
 
 The workflow uses GitHub's repository token and the already notarized assets. Signing certificates, provisioning profiles and notarization credentials remain on the build machine. Pushing a tag alone does not start publication.
 
-For planned Homebrew distribution, first publish the notarized release assets. The cask should use the published DMG URL and matching SHA-256, install `AgentStats.app` in Applications, and specify the release's macOS minimum. Update the project tap and official Homebrew Cask through their own contribution workflows. Keep download instructions marked as planned until the casks are actually available. Uninstall instructions must account for hook cleanup, system extensions, and user-owned history.
+For planned Homebrew distribution, first publish the notarized release assets. The cask should use the published DMG URL and matching SHA-256, install `AgentStats.app` in Applications, and specify the release's macOS minimum. Maintain the project tap initially. Submit to the official Homebrew Cask repository when AgentStats meets its [package acceptance policy](https://docs.brew.sh/Package-Acceptance-Policy), and update the installation instructions if accepted. Keep Homebrew installation instructions marked as planned until the tap is available. Uninstall instructions must account for hook cleanup, system extensions, and user-owned history.
 
 ## Pull Request Checklist
 
