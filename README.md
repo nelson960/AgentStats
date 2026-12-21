@@ -15,6 +15,10 @@
 
 ---
 
+## Launch Film
+
+[![Watch the AgentStats launch film on YouTube](https://img.youtube.com/vi/HCAtvwUQdi0/maxresdefault.jpg)](https://youtu.be/HCAtvwUQdi0)
+
 ## AgentStats
 
 See which agents are working, their current models, tool activity, and macOS resource usage directly from the menu bar.
@@ -49,15 +53,9 @@ AgentStats requires macOS 14.0 (Sonoma) or later. Release packages contain Apple
 2. Move **AgentStats.app** into `/Applications` and launch it. Public release packages are Developer ID signed and notarized.
 3. AgentStats automatically installs hooks for detected agents unless you have opted out. Open **Settings** to manage integrations, then start or reload your agent sessions.
 
-### Homebrew (planned)
+### Homebrew
 
-The project-maintained Homebrew tap will be available after the GitHub release.
-
-```bash
-brew install --cask nelson960/tap/agentstats
-```
-
-This command becomes available once the tap is published. Until then, install from GitHub Releases. After installing through Homebrew, launch AgentStats from Applications and complete the same integration and optional permission setup.
+Homebrew installation is not available yet. Use the GitHub Releases download above.
 
 ### Agent setup
 
@@ -119,13 +117,11 @@ macOS stores display preferences under `com.agentstats.app`. Agent session logs 
 
 1. Open **AgentStats → Settings**, switch Guard to Monitor, disable all integrations and Launch AgentStats at login, and click **Quit AgentStats**. Repair any reported hook-cleanup error before proceeding.
 2. If enabled, turn off the optional system extensions in **System Settings → General → Login Items & Extensions**. Turn off and remove the AgentStats network filter under **Network → Filters & Proxies** (or VPN & Filters). Restart macOS if extension removal awaits a reboot.
-3. Remove the app. For a GitHub package installed in Applications:
+3. Remove the app from Applications:
 
    ```bash
    rm -rf "/Applications/AgentStats.app"
    ```
-
-   For a future Homebrew installation, use `brew uninstall --cask agentstats` after disabling the integrations and extensions.
 4. To permanently remove local history, incidents, rules and preferences:
 
    ```bash
