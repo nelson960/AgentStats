@@ -1,14 +1,19 @@
-# AgentStats
+<div align="center">
+  <img src="docs/assets/app-icon.png" alt="AgentStats" width="88" height="88" />
+  <h1>AgentStats</h1>
+  <p><strong>Real-time activity and security for AI coding agents.</strong></p>
+  <p>Native macOS menu bar monitoring for Claude Code, Codex, and Antigravity, with Agent Guard for investigating activity and protecting sensitive resources.</p>
+  <p>
+    <img src="https://img.shields.io/badge/platform-macOS%2014%2B-black" alt="platform macOS 14+" />
+    <img src="https://img.shields.io/badge/language-Swift-F05138" alt="language Swift" />
+    <img src="https://img.shields.io/badge/license-MIT-blue" alt="license MIT" />
+    <img src="https://img.shields.io/badge/version-v0.3.0-brightgreen" alt="version v0.3.0" />
+    <img src="https://img.shields.io/badge/privacy-local--first-teal" alt="privacy local-first" />
+  </p>
+  <p><a href="https://github.com/nelson960/AgentStats/releases"><strong>Download AgentStats</strong></a></p>
+</div>
 
-![AgentStats app icon](docs/assets/app-icon.png)
-
-**Real-time activity and security for AI coding agents.**
-
-Native macOS menu bar monitoring for Claude Code, Codex, and Antigravity, with Agent Guard for investigating activity and protecting sensitive resources.
-
-**v0.3.0 · macOS 14+ · Swift · MIT · Local-first**
-
-[**Download AgentStats**](https://github.com/nelson960/AgentStats/releases)
+---
 
 ## AgentStats
 

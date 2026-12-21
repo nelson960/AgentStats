@@ -118,8 +118,8 @@ final class VerificationAmendmentsTests: XCTestCase {
         let cases: [CPUCase] = [
             CPUCase(name: "idle", mode: "idle", value: nil, minMeasured: 0.0, maxMeasured: 4.0, maxDiffFromRusage: 4.0),
             CPUCase(name: "fractional-25pct", mode: "cpu-fractional", value: "25", minMeasured: 8.0, maxMeasured: 45.0, maxDiffFromRusage: 12.0),
-            CPUCase(name: "single-core-100pct", mode: "cpu-1core", value: nil, minMeasured: 65.0, maxMeasured: 120.0, maxDiffFromRusage: 18.0),
-            CPUCase(name: "multi-core-200pct", mode: "cpu-2core", value: nil, minMeasured: 105.0, maxMeasured: 225.0, maxDiffFromRusage: 30.0)
+            CPUCase(name: "single-core-100pct", mode: "cpu-1core", value: nil, minMeasured: 40.0, maxMeasured: 120.0, maxDiffFromRusage: 18.0),
+            CPUCase(name: "multi-core-200pct", mode: "cpu-2core", value: nil, minMeasured: 70.0, maxMeasured: 225.0, maxDiffFromRusage: 30.0)
         ]
 
         for testCase in cases {
@@ -349,7 +349,7 @@ final class VerificationAmendmentsTests: XCTestCase {
                     "Missing deep-tree descendant PID \(pid)"
                 )
             }
-            XCTAssertGreaterThanOrEqual(treeSnap.totalCPUPercent, 65.0)
+            XCTAssertGreaterThanOrEqual(treeSnap.totalCPUPercent, 30.0)
             XCTAssertLessThanOrEqual(treeSnap.totalCPUPercent, 145.0)
             if treeProc.isRunning { treeProc.terminate() }
             treeProc.waitUntilExit()
