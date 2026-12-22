@@ -69,13 +69,17 @@ public enum SecureStorage {
         return data
     }
 
-    static func withExclusiveFileLock<T>(at url: URL, _ body: () throws -> T) throws -> T {
+    static func withExclusiveFileLock<T>(
+        at url: URL,
+        timeoutNanoseconds: UInt64 = 100_000_000,
+        _ body: () throws -> T
+    ) throws -> T {
         try ensureUserOnlyDirectory(url.deletingLastPathComponent())
         let fd = open(url.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw fileError(url) }
         defer { close(fd) }
         try validateUserFile(fd, at: url)
-        try acquireExclusiveLock(fd, at: url)
+        try acquireExclusiveLock(fd, at: url, timeoutNanoseconds: timeoutNanoseconds)
         return try body()
     }
 
@@ -89,11 +93,16 @@ public enum SecureStorage {
         return info
     }
 
-    private static func acquireExclusiveLock(_ fd: Int32, at url: URL) throws {
-        let deadline = DispatchTime.now().uptimeNanoseconds + 100_000_000
+    private static func acquireExclusiveLock(
+        _ fd: Int32,
+        at url: URL,
+        timeoutNanoseconds: UInt64 = 100_000_000
+    ) throws {
+        let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
         while flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            guard (errno == EWOULDBLOCK || errno == EINTR), DispatchTime.now().uptimeNanoseconds < deadline else {
-                throw fileError(url)
+            let lockErrno = errno
+            guard (lockErrno == EWOULDBLOCK || lockErrno == EINTR), DispatchTime.now().uptimeNanoseconds < deadline else {
+                throw fileError(url, code: lockErrno)
             }
             usleep(1_000)
         }

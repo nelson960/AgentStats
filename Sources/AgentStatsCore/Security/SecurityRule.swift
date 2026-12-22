@@ -866,9 +866,19 @@ public final class GuardPolicyStore: @unchecked Sendable {
         try loadExisting() ?? GuardPolicySnapshot(updatedAt: Date(timeIntervalSince1970: 0))
     }
 
+    private static let policyLockTimeoutNanoseconds: UInt64 = 2_000_000_000
+
+    private func withPolicyLock<T>(_ body: () throws -> T) throws -> T {
+        try SecureStorage.withExclusiveFileLock(
+            at: rootDirectory.appendingPathComponent(".policy.lock"),
+            timeoutNanoseconds: Self.policyLockTimeoutNanoseconds,
+            body
+        )
+    }
+
     @discardableResult
     public func migrateIfNeeded() throws -> GuardPolicySnapshot? {
-        try SecureStorage.withExclusiveFileLock(at: rootDirectory.appendingPathComponent(".policy.lock")) {
+        try withPolicyLock {
             let url = SecureStorage.guardConfigURL(root: rootDirectory)
             let data: Data
             do {
@@ -885,7 +895,7 @@ public final class GuardPolicyStore: @unchecked Sendable {
     }
 
     func withCurrentPolicy<T>(expected: GuardPolicySnapshot? = nil, _ body: (GuardPolicySnapshot) throws -> T) throws -> T {
-        try SecureStorage.withExclusiveFileLock(at: rootDirectory.appendingPathComponent(".policy.lock")) {
+        try withPolicyLock {
             let current = try loadForMutation()
             if let expected, current != expected { throw GuardPolicyTransactionError.policyChanged }
             return try body(current)
@@ -911,7 +921,7 @@ public final class GuardPolicyStore: @unchecked Sendable {
     /// Used by the authenticated system extension as the authority for a user's policy.
     @discardableResult
     public func commitAuthoritative(_ proposal: GuardPolicySnapshot, expectedVersion: Int?) throws -> GuardPolicySnapshot {
-        try SecureStorage.withExclusiveFileLock(at: rootDirectory.appendingPathComponent(".policy.lock")) {
+        try withPolicyLock {
             let previous = try loadExisting()
             guard previous?.policyVersion == expectedVersion else { throw GuardPolicyTransactionError.policyChanged }
             var next = proposal
@@ -922,7 +932,7 @@ public final class GuardPolicyStore: @unchecked Sendable {
 
     /// Restore the user-owned hook copy from a verified authoritative policy without inventing a new revision.
     public func writeAuthoritativeProjection(_ snapshot: GuardPolicySnapshot) throws {
-        try SecureStorage.withExclusiveFileLock(at: rootDirectory.appendingPathComponent(".policy.lock")) {
+        try withPolicyLock {
             try writeSnapshot(snapshot)
         }
     }
