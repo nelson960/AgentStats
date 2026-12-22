@@ -177,7 +177,7 @@ set dmgFolder to (POSIX file "$DMG_MOUNT" as alias)
 set bgPicture to (POSIX file "$BG_FILE" as alias)
 tell application "Finder"
   open dmgFolder
-  delay 0.5
+  delay 0.8
   set dmgWindow to front Finder window
   set current view of dmgWindow to icon view
   set toolbar visible of dmgWindow to false
@@ -194,16 +194,46 @@ tell application "Finder"
   set position of item "Applications" of dmgFolder to {455, 166}
   close dmgWindow
   open dmgFolder
-  delay 0.5
+  delay 0.8
   update dmgFolder without registering applications
-  delay 1
+  delay 1.5
   close front Finder window
 end tell
 EOF
   then
+    if [ "${REQUIRE_NOTARIZATION:-0}" = "1" ]; then
+      echo "Error: Finder could not apply custom DMG window layout." >&2
+      exit 1
+    fi
     echo "Warning: Finder could not apply custom DMG window layout; continuing with default folder layout." >&2
   fi
+  # Wait for Finder to flush icon-view layout, window bounds, positions, and background reference.
+  ds_store_ok=0
+  for _ in $(seq 1 20); do
+    sync
+    if [ -f "$DMG_MOUNT/.DS_Store" ] && \
+       grep -aFq "bwsp" "$DMG_MOUNT/.DS_Store" && \
+       grep -aFq "icvp" "$DMG_MOUNT/.DS_Store" && \
+       grep -aFq "WindowBounds" "$DMG_MOUNT/.DS_Store" && \
+       grep -aFq "Iloc" "$DMG_MOUNT/.DS_Store" && \
+       grep -aFq "background.png" "$DMG_MOUNT/.DS_Store"; then
+      ds_store_ok=1
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "$ds_store_ok" -ne 1 ]; then
+    if [ "${REQUIRE_NOTARIZATION:-0}" = "1" ]; then
+      echo "Error: DMG .DS_Store did not flush required Finder layout metadata (icvp/background.png/WindowBounds/Iloc)." >&2
+      exit 1
+    fi
+    echo "Warning: DMG .DS_Store did not flush complete Finder layout metadata." >&2
+  fi
 else
+  if [ "${REQUIRE_NOTARIZATION:-0}" = "1" ]; then
+    echo "Error: Finder GUI session not active; cannot apply required DMG window layout." >&2
+    exit 1
+  fi
   echo "Notice: Finder GUI session not active; skipping custom DMG window layout." >&2
 fi
 
